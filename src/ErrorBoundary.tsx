@@ -65,14 +65,14 @@ export class ErrorBoundary extends Component<Props, State> {
                 marginBottom: "16px",
               }}
             >
-              ⚠
+              !
             </div>
             <h2 style={{ margin: "0 0 10px", fontSize: "18px", color: "#f87171" }}>
-              {this.props.fallbackTitle || "Wystąpił nieoczekiwany błąd w aplikacji"}
+              {this.props.fallbackTitle || "Unexpected simulator error"}
             </h2>
             <p style={{ margin: "0 0 16px", fontSize: "13px", color: "#94a3b8", lineHeight: 1.5 }}>
-              Interfejs symulatora napotkał problem podczas renderowania. Możesz zrestartować aplikację
-              lub wyczyścić zapisany stan sesji.
+              The simulator interface encountered a rendering problem. You can reload the page or clear
+              saved session storage.
             </p>
             {this.state.error && (
               <pre
@@ -92,7 +92,7 @@ export class ErrorBoundary extends Component<Props, State> {
                 {this.state.error.name}: {this.state.error.message}
               </pre>
             )}
-            <div style={{ display: "flex", gap: "10px", justifyContent: "center" }}>
+            <div style={{ display: "flex", gap: "10px", justifyContent: "center", flexWrap: "wrap" }}>
               <button
                 type="button"
                 onClick={() => window.location.reload()}
@@ -107,11 +107,12 @@ export class ErrorBoundary extends Component<Props, State> {
                   cursor: "pointer",
                 }}
               >
-                Odśwież stronę
+                Reload page
               </button>
               <button
                 type="button"
                 onClick={() => {
+                  localStorage.removeItem("rapid-sim-projects");
                   localStorage.removeItem("rapid-sim-student-projects");
                   window.location.reload();
                 }}
@@ -126,7 +127,7 @@ export class ErrorBoundary extends Component<Props, State> {
                   cursor: "pointer",
                 }}
               >
-                Wyczyść pamięć podręczną i zresetuj
+                Clear storage & reset
               </button>
             </div>
           </div>

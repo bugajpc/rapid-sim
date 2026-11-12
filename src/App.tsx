@@ -1,29 +1,99 @@
 import Editor, { type Monaco, type OnMount } from "@monaco-editor/react";
 import type { editor as MonacoEditorType } from "monaco-editor";
-import { useEffect, useRef, useState } from "react";
-import { RobotScene } from "./RobotScene";
-import { TaskDetailsModal } from "./TaskDetailsModal";
-import { LessonLectureModal } from "./LessonLectureModal";
-import { QuizView } from "./QuizView";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { RobotScene, type CameraViewPreset } from "./RobotScene";
 import { moveCPosition } from "./motion";
-import { blankProjectCode, compile, evaluateExpression, examples, formatTPWrite, tasks, targetNamesInCode, targets, type Command, type ExecutionStatus, type SignalMap, type StudentProject, type Task, type ToolKind } from "./rapid";
-import { clampToReach, conveyorConfig, defaultTablePosition, defaultTcp, defaultWorkObjects, getFloorZ, isOverConveyor, isReachable, robotReach, tableConfig, type BlockItem, type SceneSnapshot } from "./robotConfig";
+import {
+  blankProjectCode,
+  compile,
+  evaluateExpression,
+  extractCodeTargets,
+  extractPosFromValue,
+  formatTPWrite,
+  setVariableByPath,
+  targetNamesInCode,
+  targets,
+  type Command,
+  type CompiledFunctionDef,
+  type ExecutionStatus,
+  type SignalMap,
+  type StudentProject,
+  type ToolKind,
+} from "./rapid";
+import { rapidDocEntries } from "./rapidDocs";
+import {
+  blockConfig,
+  clampToReach,
+  defaultStationConfig,
+  defaultTablePosition,
+  defaultTcp,
+  defaultWorkObjects,
+  evaluateSensor,
+  getFloorZ,
+  getSensorSurfaceZ,
+  isOverConveyor,
+  isReachable,
+  robotReach,
+  sensorConfig,
+  stationLayout,
+  tableConfig,
+  type BlockItem,
+  type SceneSnapshot,
+  type SensorItem,
+  type StationConfig,
+} from "./robotConfig";
 
-const initialInputs: SignalMap = { S1: false, diStart: false, diPartPresent: false, diReset: false, diSafetyOk: true };
-const initialOutputs: SignalMap = { H1: false, doReady: false, doGripper: false, doBusy: false, doComplete: false };
+const initialInputs: SignalMap = {
+  diStart: false,
+  diPartPresent: false,
+  diSafetyOk: true,
+};
+const initialOutputs: SignalMap = {
+  doGripper: false,
+  doConveyorRun: false,
+  doConveyorRev: false,
+  doReady: false,
+  doCycleComplete: false,
+};
 const initialPose = defaultTcp;
 const initialBlock: [number, number, number] = targets.pGripPick;
-const projectsKey = "rapid-sim-student-projects";
+const projectsKey = "rapid-sim-projects";
+const legacyProjectsKey = "rapid-sim-student-projects";
 
 function loadProjects(): StudentProject[] {
   try {
-    const value = localStorage.getItem(projectsKey);
-    return value ? JSON.parse(value) : [];
-  } catch { return []; }
+    const raw = localStorage.getItem(projectsKey) ?? localStorage.getItem(legacyProjectsKey);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (item): item is StudentProject =>
+          Boolean(
+            item &&
+              typeof item === "object" &&
+              typeof item.name === "string" &&
+              typeof item.code === "string" &&
+              item.targets &&
+              typeof item.targets === "object"
+          )
+      )
+      .map((item) => ({
+        ...item,
+        id: item.id || `${item.name}-${item.savedAt || Date.now()}`,
+        customTargets: Array.isArray(item.customTargets) ? item.customTargets : [],
+        savedAt: item.savedAt || new Date().toISOString(),
+      }));
+  } catch {
+    return [];
+  }
 }
 
-function Status({ status }: { status: ExecutionStatus }) { return <span className={`status ${status.replaceAll(" ", "-").toLowerCase()}`}>{status}</span>; }
-
+function Status({ status }: { status: ExecutionStatus }) {
+  return (
+    <span className={`status ${status.replaceAll(" ", "-").toLowerCase()}`}>{status}</span>
+  );
+}
 
 function getSignalValue(map: SignalMap, key: string): boolean | undefined {
   if (key in map) return map[key];
@@ -36,82 +106,230 @@ function setSignalValue(map: SignalMap, key: string, value: boolean): SignalMap 
   return { ...map, [existingKey || key]: value };
 }
 
-function extractSignalsFromCode(codeText: string, task?: Task): { inputs: SignalMap; outputs: SignalMap } {
-  const inputMap: SignalMap = task?.defaultInputs ? { ...task.defaultInputs } : { ...initialInputs };
-  const outputMap: SignalMap = task?.defaultOutputs ? { ...task.defaultOutputs } : { ...initialOutputs };
+function extractSignalsFromCode(codeText: string): { inputs: SignalMap; outputs: SignalMap } {
+  const inputMap: SignalMap = { ...initialInputs };
+  const outputMap: SignalMap = { ...initialOutputs };
 
-  if (task?.category === "elm08") {
-    if (!("S1" in inputMap)) inputMap["S1"] = false;
-  }
-
-  // Scan code for WaitDI <sig>
   for (const m of codeText.matchAll(/\bWaitDI\s+([A-Za-z_]\w*)/gi)) {
     const name = m[1];
-    if (!(name in inputMap)) inputMap[name] = false;
+    if (!Object.keys(inputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
+      inputMap[name] = false;
+    }
   }
-
-  // Scan code for DInput(<sig>)
   for (const m of codeText.matchAll(/\bDInput\s*\(\s*([A-Za-z_]\w*)\s*\)/gi)) {
     const name = m[1];
-    if (!(name in inputMap)) inputMap[name] = false;
+    if (!Object.keys(inputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
+      inputMap[name] = false;
+    }
   }
-
-  // Scan code for conditions on known inputs: S1..S9, B1..B9, B_MAG, B_LEWY, B_PRAWY, di_*
-  for (const m of codeText.matchAll(/\b(di_[A-Za-z0-9_]+|[SB]\d+|B_LEWY|B_PRAWY|B_MAG)\b/gi)) {
+  for (const m of codeText.matchAll(/\b(di[A-Za-z0-9_]+)\b/g)) {
     const name = m[1];
-    if (!(name in inputMap)) inputMap[name] = false;
+    if (!Object.keys(inputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
+      inputMap[name] = false;
+    }
   }
 
-  // Scan code for do_*
-  for (const m of codeText.matchAll(/\b(do_[A-Za-z0-9_]+)\b/gi)) {
+  for (const m of codeText.matchAll(/\b(do[A-Za-z0-9_]+)\b/g)) {
     const name = m[1];
-    if (!(name in outputMap)) outputMap[name] = false;
+    if (!Object.keys(outputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
+      outputMap[name] = false;
+    }
   }
-
-  // Scan code for Set <sig>, Reset <sig>
-  for (const m of codeText.matchAll(/\b(?:Set|Reset)\s+([A-Za-z_]\w*)/gi)) {
+  for (const m of codeText.matchAll(/\b(?:Set|Reset|SetDO|ResetDO)\s+([A-Za-z_]\w*)/gi)) {
     const name = m[1];
-    if (!(name in outputMap)) outputMap[name] = false;
+    if (!Object.keys(outputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
+      outputMap[name] = false;
+    }
   }
-
-  // Scan code for PulseDO ... <sig>
   for (const m of codeText.matchAll(/\bPulseDO\b[^;]*\b([A-Za-z_]\w*)\s*;/gi)) {
     const name = m[1];
-    if (!(name in outputMap)) outputMap[name] = false;
+    if (!Object.keys(outputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
+      outputMap[name] = false;
+    }
   }
-
-  // Scan code for WaitDO <sig>
   for (const m of codeText.matchAll(/\bWaitDO\s+([A-Za-z_]\w*)/gi)) {
     const name = m[1];
-    if (!(name in outputMap)) outputMap[name] = false;
+    if (!Object.keys(outputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
+      outputMap[name] = false;
+    }
   }
-
-  // Scan code for DOutput(<sig>)
   for (const m of codeText.matchAll(/\bDOutput\s*\(\s*([A-Za-z_]\w*)\s*\)/gi)) {
     const name = m[1];
-    if (!(name in outputMap)) outputMap[name] = false;
+    if (!Object.keys(outputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
+      outputMap[name] = false;
+    }
   }
 
   return { inputs: inputMap, outputs: outputMap };
 }
 
 export function App() {
-  const [viewMode, setViewMode] = useState<"simulator" | "quiz">("simulator");
-  const [sidebarTab, setSidebarTab] = useState<"lessons" | "tasks">("lessons");
-  const [selected, setSelected] = useState(examples[0]);
-  const [selectedTask, setSelectedTask] = useState<Task>();
-  const [viewingTask, setViewingTask] = useState<Task | undefined>();
-  const [viewingLecture, setViewingLecture] = useState<typeof examples[number] | undefined>();
-  const [code, setCode] = useState(examples[0].code);
-  const [projectName, setProjectName] = useState("Moj program");
+  const [code, setCode] = useState(blankProjectCode);
+  const [projectName, setProjectName] = useState("My Project");
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [projectSearch, setProjectSearch] = useState("");
+  const [savedProjects, setSavedProjects] = useState<StudentProject[]>(loadProjects);
+
   const [speedOverride, setSpeedOverride] = useState<number>(100);
   const speedOverrideRef = useRef<number>(speedOverride);
   speedOverrideRef.current = speedOverride;
-  const [showConveyor, setShowConveyor] = useState<boolean>(true);
-  const [showGravityFeeder, setShowGravityFeeder] = useState<boolean>(true);
-  const isStepMode = useRef<boolean>(false);
-  const decorationsRef = useRef<string[]>([]);
 
+  const [status, setStatus] = useState<ExecutionStatus>("Ready");
+  const [consoleLines, setConsoleLines] = useState<string[]>([
+    "RAPID Sim ready. Edit code or drag targets in the 3D preview.",
+  ]);
+  const [consoleOpen, setConsoleOpen] = useState(true);
+  const [bottomTab, setBottomTab] = useState<"console" | "signals">("console");
+  const [inputs, setInputs] = useState<SignalMap>(() => extractSignalsFromCode(blankProjectCode).inputs);
+  const [outputs, setOutputs] = useState<SignalMap>(
+    () => extractSignalsFromCode(blankProjectCode).outputs
+  );
+  const inputsRef = useRef<SignalMap>(inputs);
+  const outputsRef = useRef<SignalMap>(outputs);
+
+  useEffect(() => {
+    inputsRef.current = inputs;
+  }, [inputs]);
+
+  useEffect(() => {
+    outputsRef.current = outputs;
+  }, [outputs]);
+
+  const [tool, setTool] = useState<ToolKind>("pen");
+  const [showTable, setShowTable] = useState(true);
+  const [tablePosition, setTablePosition] = useState<[number, number]>(defaultTablePosition);
+  const [tableEditing, setTableEditing] = useState(false);
+  const [station, setStation] = useState<StationConfig>(defaultStationConfig);
+  const [blocks, setBlocks] = useState<BlockItem[]>([{ id: "block-1", position: initialBlock }]);
+  const [sensors, setSensors] = useState<SensorItem[]>([]);
+  const [heldBlockId, setHeldBlockId] = useState<string | null>(null);
+  const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
+  const [selectedSensorId, setSelectedSensorId] = useState<string | null>(null);
+  const [sensorGizmoMode, setSensorGizmoMode] = useState<"translate" | "rotate">("translate");
+  const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
+  const [tcp, setTcp] = useState<[number, number, number]>(initialPose);
+  const [target, setTarget] = useState<string>();
+  const [targetPositions, setTargetPositions] = useState<Record<string, [number, number, number]>>(
+    () => ({ ...targets })
+  );
+  const [customTargets, setCustomTargets] = useState<string[]>([]);
+  const [selectedTarget, setSelectedTarget] = useState<string>();
+  const [tcpEditing, setTcpEditing] = useState(false);
+  const [tcpPitch, setTcpPitch] = useState<number>(-90);
+  const [trail, setTrail] = useState<[number, number, number][]>([]);
+  const [activeLine, setActiveLine] = useState<number>();
+  const [awaiting, setAwaiting] = useState<{
+    signal?: string;
+    value?: boolean;
+    expr?: string;
+    timeFlagVar?: string;
+  }>();
+  const [docsOpen, setDocsOpen] = useState(false);
+  const [docsSearch, setDocsSearch] = useState("");
+  const [docsCategory, setDocsCategory] = useState<string>("All");
+  const [cameraCommand, setCameraCommand] = useState<{ view: CameraViewPreset; seq: number }>();
+
+  // Responsive layout state
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1440
+  );
+  const isMobile = viewportWidth <= 768;
+  const isTablet = viewportWidth > 768 && viewportWidth <= 1024;
+  const [mobilePane, setMobilePane] = useState<"projects" | "editor" | "sim">("sim");
+
+  const [projectsOpen, setProjectsOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth > 1024 : true
+  );
+  const [sidebarWidth, setSidebarWidth] = useState(250);
+  const [simulationWidth, setSimulationWidth] = useState<number>(() => {
+    if (typeof window !== "undefined") {
+      const initialSidebar = window.innerWidth > 1024 ? 250 : 0;
+      const separators = 12;
+      const available = window.innerWidth - initialSidebar - separators;
+      return Math.max(320, Math.floor(available / 2));
+    }
+    return 540;
+  });
+  const [bottomHeight, setBottomHeight] = useState(220);
+  const [signalsWidth, setSignalsWidth] = useState<number>(() => {
+    if (typeof window !== "undefined") {
+      return Math.max(260, Math.min(580, Math.round(window.innerWidth * 0.38)));
+    }
+    return 480;
+  });
+  const [signalsPanelWidth, setSignalsPanelWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? (window.innerWidth <= 768 ? window.innerWidth : 480) : 480
+  );
+
+  const [contextMenu, setContextMenu] = useState<
+    | { type: "target"; x: number; y: number; target: string }
+    | { type: "block"; x: number; y: number; id: string }
+    | { type: "sensor"; x: number; y: number; id: string }
+  >();
+  const [newTargetPoint, setNewTargetPoint] = useState<[number, number, number]>();
+  const [targetName, setTargetName] = useState("");
+
+  // Execution & scene refs
+  const commands = useRef<Command[]>([]);
+  const compiledCodeRef = useRef<string>("");
+  const pc = useRef(0);
+  const syncStepsRef = useRef(0);
+  const timer = useRef<number>();
+  const waitPollTimerRef = useRef<number>();
+  const maxWaitTimerRef = useRef<number>();
+  const pulseTimers = useRef<number[]>([]);
+  const dropTimers = useRef<Record<string, number>>({});
+  const showTableRef = useRef(true);
+  const tablePositionRef = useRef<[number, number]>(defaultTablePosition);
+  const stationRef = useRef<StationConfig>(defaultStationConfig);
+  const cancelled = useRef(false);
+  const isStepMode = useRef(false);
+  const tcpRef = useRef<[number, number, number]>(initialPose);
+  const tcpPitchRef = useRef<number>(-90);
+  const trailRef = useRef<[number, number, number][]>([]);
+  const targetPositionsRef = useRef<Record<string, [number, number, number]>>({ ...targets });
+  const customTargetsRef = useRef<string[]>([]);
+  const importInputRef = useRef<HTMLInputElement>(null);
+  const toolRef = useRef<ToolKind>("pen");
+  const heldBlockIdRef = useRef<string | null>(null);
+  const blocksRef = useRef<BlockItem[]>([{ id: "block-1", position: initialBlock }]);
+  const sensorsRef = useRef<SensorItem[]>([]);
+  const undoStackRef = useRef<SceneSnapshot[]>([]);
+  const redoStackRef = useRef<SceneSnapshot[]>([]);
+  const runBaselineRef = useRef<{ scene: SceneSnapshot; outputs: SignalMap } | null>(null);
+  const variablesRef = useRef<Record<string, any>>({});
+  const functionsRef = useRef<Record<string, CompiledFunctionDef>>({});
+  const decorationsRef = useRef<string[]>([]);
+  const monacoRef = useRef<Monaco>();
+  const monacoEditorRef = useRef<MonacoEditorType.IStandaloneCodeEditor>();
+  const editorPanelRef = useRef<HTMLElement>(null);
+  const bottomContentRef = useRef<HTMLDivElement>(null);
+  const signalsPanelRef = useRef<HTMLDivElement>(null);
+  const statusRef = useRef<ExecutionStatus>("Ready");
+  statusRef.current = status;
+
+  useEffect(() => {
+    const onResize = () => {
+      const w = window.innerWidth;
+      setViewportWidth(w);
+      if (w > 1024) {
+        setSimulationWidth((prev) => {
+          const sb = projectsOpen ? sidebarWidth : 38;
+          const maxW = Math.max(300, w - sb - 300 - 12);
+          return Math.min(maxW, Math.max(300, prev));
+        });
+      }
+      if (w > 768) {
+        setSignalsWidth((prev) => {
+          const maxSignalsW = Math.max(220, w - 220 - 6);
+          return Math.min(maxSignalsW, Math.max(220, prev));
+        });
+      }
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [projectsOpen, sidebarWidth]);
 
   const updateProgramPointer = (line?: number) => {
     if (!monacoEditorRef.current || !monacoRef.current) return;
@@ -137,93 +355,6 @@ export function App() {
     editor.revealLineInCenterIfOutsideViewport(line);
   };
 
-  const [savedProjects, setSavedProjects] = useState<StudentProject[]>(loadProjects);
-  const [status, setStatus] = useState<ExecutionStatus>("Ready");
-  const [consoleLines, setConsoleLines] = useState<string[]>(["RAPID Sim gotowy. Wybierz lekcje lub zadanie i uruchom program."]);
-  const [inputs, setInputs] = useState<SignalMap>(initialInputs);
-  const [outputs, setOutputs] = useState<SignalMap>(initialOutputs);
-  const inputsRef = useRef<SignalMap>(initialInputs);
-  const outputsRef = useRef<SignalMap>(initialOutputs);
-
-  useEffect(() => {
-    inputsRef.current = inputs;
-  }, [inputs]);
-
-  useEffect(() => {
-    outputsRef.current = outputs;
-  }, [outputs]);
-
-  // Sync signals on initial mount
-  useEffect(() => {
-    const { inputs: initIn, outputs: initOut } = extractSignalsFromCode(code, selectedTask);
-    setInputs(initIn);
-    inputsRef.current = initIn;
-    setOutputs(initOut);
-    outputsRef.current = initOut;
-  }, []);
-
-  
-
-  const [tool, setTool] = useState<ToolKind>("pen");
-  const [showTable, setShowTable] = useState(true);
-  const [tablePosition, setTablePosition] = useState<[number, number]>(defaultTablePosition);
-  const [tableEditing, setTableEditing] = useState(false);
-  const [blocks, setBlocks] = useState<BlockItem[]>([{ id: "block-1", position: initialBlock }]);
-  const [heldBlockId, setHeldBlockId] = useState<string | null>(null);
-  const [selectedBlockId, setSelectedBlockId] = useState<string | null>(null);
-  const [canUndo, setCanUndo] = useState(false);
-  const [canRedo, setCanRedo] = useState(false);
-  const [tcp, setTcp] = useState<[number, number, number]>(initialPose);
-  const [target, setTarget] = useState<string>();
-  const [targetPositions, setTargetPositions] = useState<Record<string, [number, number, number]>>(() => ({ ...targets }));
-  const [customTargets, setCustomTargets] = useState<string[]>([]);
-  const [selectedTarget, setSelectedTarget] = useState<string>();
-  const [tcpEditing, setTcpEditing] = useState(false);
-  const [tcpPitch, setTcpPitch] = useState<number>(-90);
-  const [trail, setTrail] = useState<[number, number, number][]>([]);
-  const [activeLine, setActiveLine] = useState<number>();
-  const [awaiting, setAwaiting] = useState<{ signal: string; value: boolean }>();
-  const [lessonsOpen, setLessonsOpen] = useState(true);
-  const [sidebarWidth, setSidebarWidth] = useState(250);
-  const [simulationWidth, setSimulationWidth] = useState<number>(() => {
-    if (typeof window !== "undefined") {
-      const initialSidebar = 250;
-      const separators = 12;
-      const available = window.innerWidth - initialSidebar - separators;
-      return Math.max(320, Math.floor(available / 2));
-    }
-    return 540;
-  });
-  const [bottomHeight, setBottomHeight] = useState(235);
-  const [contextMenu, setContextMenu] = useState<
-    | { type: "target"; x: number; y: number; target: string }
-    | { type: "block"; x: number; y: number; id: string }
-  >();
-  const [newTargetPoint, setNewTargetPoint] = useState<[number, number, number]>();
-  const [targetName, setTargetName] = useState("");
-  const commands = useRef<Command[]>([]);
-  const pc = useRef(0);
-  const timer = useRef<number>();
-  const dropTimers = useRef<Record<string, number>>({});
-  const showTableRef = useRef(true);
-  const tablePositionRef = useRef<[number, number]>(defaultTablePosition);
-  const cancelled = useRef(false);
-  const tcpRef = useRef<[number, number, number]>(initialPose);
-  const tcpPitchRef = useRef<number>(-90);
-  const trailRef = useRef<[number, number, number][]>([]);
-  const targetPositionsRef = useRef<Record<string, [number, number, number]>>({ ...targets });
-  const customTargetsRef = useRef<string[]>([]);
-  const importInputRef = useRef<HTMLInputElement>(null);
-  const toolRef = useRef<ToolKind>("pen");
-  const heldBlockIdRef = useRef<string | null>(null);
-  const blocksRef = useRef<BlockItem[]>([{ id: "block-1", position: initialBlock }]);
-  const undoStackRef = useRef<SceneSnapshot[]>([]);
-  const redoStackRef = useRef<SceneSnapshot[]>([]);
-  const variablesRef = useRef<Record<string, any>>({});
-  const monacoRef = useRef<Monaco>();
-  const monacoEditorRef = useRef<MonacoEditorType.IStandaloneCodeEditor>();
-  const editorPanelRef = useRef<HTMLElement>(null);
-
   const clearEditorMarkers = () => {
     if (!monacoEditorRef.current || !monacoRef.current) return;
     const model = monacoEditorRef.current.getModel();
@@ -243,23 +374,219 @@ export function App() {
           endLineNumber: line,
           endColumn: 1000,
           message,
-          severity: 8, // MarkerSeverity.Error
+          severity: 8,
         },
       ]);
     }
   };
+
+  const log = (message: string) =>
+    setConsoleLines((items) => [...items.slice(-299), `> ${message}`]);
+
+  const clearTimer = () => {
+    if (timer.current) {
+      window.clearTimeout(timer.current);
+      window.cancelAnimationFrame(timer.current);
+      timer.current = undefined;
+    }
+    if (waitPollTimerRef.current) {
+      window.clearInterval(waitPollTimerRef.current);
+      waitPollTimerRef.current = undefined;
+    }
+    if (maxWaitTimerRef.current) {
+      window.clearTimeout(maxWaitTimerRef.current);
+      maxWaitTimerRef.current = undefined;
+    }
+  };
+
+  const clearPulseTimers = () => {
+    pulseTimers.current.forEach((id) => window.clearTimeout(id));
+    pulseTimers.current = [];
+  };
+
+  const clearAllDropTimers = () => {
+    Object.values(dropTimers.current).forEach((timerId) => window.cancelAnimationFrame(timerId));
+    dropTimers.current = {};
+  };
+
+  const clearBlockDropTimer = (id: string) => {
+    if (dropTimers.current[id]) {
+      window.cancelAnimationFrame(dropTimers.current[id]);
+      delete dropTimers.current[id];
+    }
+  };
+
+  const updateUndoRedoState = () => {
+    setCanUndo(undoStackRef.current.length > 0);
+    setCanRedo(redoStackRef.current.length > 0);
+  };
+
+  const captureSceneSnapshot = (): SceneSnapshot => ({
+    targets: Object.fromEntries(
+      Object.entries(targetPositionsRef.current).map(([k, v]) => [
+        k,
+        [...v] as [number, number, number],
+      ])
+    ),
+    customTargets: [...customTargetsRef.current],
+    tcp: [...tcpRef.current],
+    tcpPitch: tcpPitchRef.current,
+    tool: toolRef.current,
+    showTable: showTableRef.current,
+    tablePosition: [...tablePositionRef.current],
+    station: { ...stationRef.current },
+    blocks: blocksRef.current.map((b) => ({ ...b, position: [...b.position] })),
+    sensors: sensorsRef.current.map((s) => ({ ...s, position: [...s.position] })),
+  });
+
+  const ensureRunBaseline = () => {
+    if (!runBaselineRef.current) {
+      runBaselineRef.current = {
+        scene: captureSceneSnapshot(),
+        outputs: { ...outputsRef.current },
+      };
+    }
+  };
+
+  const pushSceneSnapshot = () => {
+    const snapshot = captureSceneSnapshot();
+    undoStackRef.current.push(snapshot);
+    if (undoStackRef.current.length > 50) undoStackRef.current.shift();
+    redoStackRef.current = [];
+    if (statusRef.current === "Ready") {
+      runBaselineRef.current = null;
+    }
+    updateUndoRedoState();
+  };
+
+  const replaceTrail = (points: [number, number, number][]) => {
+    trailRef.current = points;
+    setTrail(points);
+  };
+
+  const appendTrailPoint = (point: [number, number, number], force = false) => {
+    const previous = trailRef.current.at(-1);
+    const distance = previous
+      ? Math.hypot(point[0] - previous[0], point[1] - previous[1], point[2] - previous[2])
+      : Infinity;
+    if (!force && distance < 6) return;
+    const nextTrail = [...trailRef.current.slice(-499), point];
+    trailRef.current = nextTrail;
+    setTrail(nextTrail);
+  };
+
+  const restoreSceneSnapshot = (snapshot: SceneSnapshot) => {
+    clearTimer();
+    clearPulseTimers();
+    clearAllDropTimers();
+    cancelled.current = true;
+    targetPositionsRef.current = { ...snapshot.targets };
+    setTargetPositions({ ...snapshot.targets });
+    customTargetsRef.current = [...snapshot.customTargets];
+    setCustomTargets([...snapshot.customTargets]);
+    tcpRef.current = [...snapshot.tcp];
+    setTcp([...snapshot.tcp]);
+    tcpPitchRef.current = snapshot.tcpPitch;
+    setTcpPitch(snapshot.tcpPitch);
+    toolRef.current = snapshot.tool;
+    setTool(snapshot.tool);
+    showTableRef.current = true;
+    setShowTable(true);
+    tablePositionRef.current = [...snapshot.tablePosition];
+    setTablePosition([...snapshot.tablePosition]);
+    const nextStation = snapshot.station
+      ? { ...defaultStationConfig, ...snapshot.station }
+      : { ...defaultStationConfig };
+    stationRef.current = nextStation;
+    setStation(nextStation);
+    const restoredBlocks = snapshot.blocks.map((b) => ({
+      ...b,
+      position: [...b.position] as [number, number, number],
+    }));
+    blocksRef.current = restoredBlocks;
+    setBlocks(restoredBlocks);
+    const restoredSensors = (snapshot.sensors || []).map((s) => ({
+      ...s,
+      position: [...s.position] as [number, number, number],
+    }));
+    sensorsRef.current = restoredSensors;
+    setSensors(restoredSensors);
+    const codeBaseInputs = extractSignalsFromCode(code).inputs;
+    for (const s of restoredSensors) {
+      codeBaseInputs[s.signalName] = evaluateSensor(s, restoredBlocks);
+    }
+    inputsRef.current = codeBaseInputs;
+    setInputs(codeBaseInputs);
+    heldBlockIdRef.current = null;
+    setHeldBlockId(null);
+    setSelectedBlockId(null);
+    setSelectedSensorId(null);
+    setSelectedTarget(undefined);
+    setTcpEditing(false);
+    setTableEditing(false);
+    setOutputs((values) => {
+      const updated: SignalMap = {
+        ...values,
+        doGripper: false,
+        doConveyorRun: nextStation.conveyorRunning,
+        doConveyorRev: nextStation.conveyorDirection === -1,
+      };
+      outputsRef.current = updated;
+      return updated;
+    });
+    replaceTrail([]);
+  };
+
+  const undo = useCallback(() => {
+    if (undoStackRef.current.length === 0) return;
+    const current = captureSceneSnapshot();
+    const previous = undoStackRef.current.pop()!;
+    redoStackRef.current.push(current);
+    restoreSceneSnapshot(previous);
+    if (statusRef.current === "Ready") runBaselineRef.current = null;
+    updateUndoRedoState();
+    log("Undo scene change.");
+  }, []);
+
+  const redo = useCallback(() => {
+    if (redoStackRef.current.length === 0) return;
+    const current = captureSceneSnapshot();
+    const nextSnap = redoStackRef.current.pop()!;
+    undoStackRef.current.push(current);
+    restoreSceneSnapshot(nextSnap);
+    if (statusRef.current === "Ready") runBaselineRef.current = null;
+    updateUndoRedoState();
+    log("Redo scene change.");
+  }, []);
 
   const handleCodeChange = (value?: string) => {
     const newCode = value ?? "";
     setCode(newCode);
     clearEditorMarkers();
 
-    const { inputs: codeInputs, outputs: codeOutputs } = extractSignalsFromCode(newCode, selectedTask);
+    // Sync any newly declared robtargets from code into targetPositions if missing
+    const codeTargets = extractCodeTargets(newCode);
+    if (Object.keys(codeTargets).length > 0) {
+      let targetsChanged = false;
+      const nextTargets = { ...targetPositionsRef.current };
+      for (const [k, pos] of Object.entries(codeTargets)) {
+        if (!(k in nextTargets)) {
+          nextTargets[k] = pos;
+          targetsChanged = true;
+        }
+      }
+      if (targetsChanged) {
+        targetPositionsRef.current = nextTargets;
+        setTargetPositions(nextTargets);
+      }
+    }
+
+    const { inputs: codeInputs, outputs: codeOutputs } = extractSignalsFromCode(newCode);
     setInputs((prev) => {
       let changed = false;
       const next = { ...prev };
       for (const [k, v] of Object.entries(codeInputs)) {
-        if (!(k in next)) {
+        if (!Object.keys(next).some((existing) => existing.toLowerCase() === k.toLowerCase())) {
           next[k] = v;
           changed = true;
         }
@@ -274,7 +601,7 @@ export function App() {
       let changed = false;
       const next = { ...prev };
       for (const [k, v] of Object.entries(codeOutputs)) {
-        if (!(k in next)) {
+        if (!Object.keys(next).some((existing) => existing.toLowerCase() === k.toLowerCase())) {
           next[k] = v;
           changed = true;
         }
@@ -287,161 +614,141 @@ export function App() {
     });
   };
 
-  const log = (message: string) => setConsoleLines((items) => [...items, `> ${message}`]);
-  const clearTimer = () => { if (timer.current) { window.clearTimeout(timer.current); window.cancelAnimationFrame(timer.current); } timer.current = undefined; };
-  const clearAllDropTimers = () => {
-    Object.values(dropTimers.current).forEach((timerId) => window.cancelAnimationFrame(timerId));
-    dropTimers.current = {};
-  };
-  const clearBlockDropTimer = (id: string) => {
-    if (dropTimers.current[id]) {
-      window.cancelAnimationFrame(dropTimers.current[id]);
-      delete dropTimers.current[id];
-    }
-  };
-  const updateUndoRedoState = () => {
-    setCanUndo(undoStackRef.current.length > 0);
-    setCanRedo(redoStackRef.current.length > 0);
-  };
-  const captureSceneSnapshot = (): SceneSnapshot => ({
-    targets: { ...targetPositionsRef.current },
-    customTargets: [...customTargetsRef.current],
-    tcp: [...tcpRef.current],
-    tcpPitch: tcpPitchRef.current,
-    tool: toolRef.current,
-    showTable: showTableRef.current,
-    tablePosition: [...tablePositionRef.current],
-    blocks: blocksRef.current.map((b) => ({ ...b, position: [...b.position] })),
-  });
-  const pushSceneSnapshot = () => {
-    const snapshot = captureSceneSnapshot();
-    undoStackRef.current.push(snapshot);
-    if (undoStackRef.current.length > 50) undoStackRef.current.shift();
-    redoStackRef.current = [];
-    updateUndoRedoState();
-  };
-  const restoreSceneSnapshot = (snapshot: SceneSnapshot) => {
+  const reset = (codeOverride?: string) => {
     clearTimer();
-    clearAllDropTimers();
-    cancelled.current = true;
-    targetPositionsRef.current = { ...snapshot.targets };
-    setTargetPositions({ ...snapshot.targets });
-    customTargetsRef.current = [...snapshot.customTargets];
-    setCustomTargets([...snapshot.customTargets]);
-    tcpRef.current = [...snapshot.tcp];
-    setTcp([...snapshot.tcp]);
-    if (snapshot.tcpPitch !== undefined) {
-      tcpPitchRef.current = snapshot.tcpPitch;
-      setTcpPitch(snapshot.tcpPitch);
-    }
-    toolRef.current = snapshot.tool;
-    setTool(snapshot.tool);
-    showTableRef.current = snapshot.showTable;
-    setShowTable(snapshot.showTable);
-    tablePositionRef.current = [...snapshot.tablePosition];
-    setTablePosition([...snapshot.tablePosition]);
-    const restoredBlocks = snapshot.blocks.map((b) => ({ ...b, position: [...b.position] as [number, number, number] }));
-    blocksRef.current = restoredBlocks;
-    setBlocks(restoredBlocks);
-    heldBlockIdRef.current = null;
-    setHeldBlockId(null);
-    setSelectedBlockId(null);
-    setSelectedTarget(undefined);
-    setTcpEditing(false);
-    setTableEditing(false);
-    setOutputs((values) => ({ ...values, doGripper: false }));
-    replaceTrail([]);
-  };
-  const undo = () => {
-    if (undoStackRef.current.length === 0) return;
-    const current = captureSceneSnapshot();
-    const previous = undoStackRef.current.pop()!;
-    redoStackRef.current.push(current);
-    restoreSceneSnapshot(previous);
-    updateUndoRedoState();
-    log("Cofnieto zmiane w scenie (Undo).");
-  };
-  const redo = () => {
-    if (redoStackRef.current.length === 0) return;
-    const current = captureSceneSnapshot();
-    const next = redoStackRef.current.pop()!;
-    undoStackRef.current.push(current);
-    restoreSceneSnapshot(next);
-    updateUndoRedoState();
-    log("Ponowiono zmiane w scenie (Redo).");
-  };
-
-  const replaceTrail = (points: [number, number, number][]) => { trailRef.current = points; setTrail(points); };
-  const appendTrailPoint = (point: [number, number, number], force = false) => {
-    const previous = trailRef.current.at(-1);
-    const distance = previous ? Math.hypot(point[0] - previous[0], point[1] - previous[1], point[2] - previous[2]) : Infinity;
-    if (!force && distance < 8) return;
-    const next = [...trailRef.current.slice(-499), point];
-    trailRef.current = next;
-    setTrail(next);
-  };
-  const reset = (activeTask?: Task) => {
-    clearTimer();
+    clearPulseTimers();
     clearAllDropTimers();
     cancelled.current = true;
     pc.current = 0;
-    tcpRef.current = initialPose;
+    syncStepsRef.current = 0;
+    commands.current = [];
+    compiledCodeRef.current = "";
     heldBlockIdRef.current = null;
-    const resetBlocks: BlockItem[] = activeTask?.blocks
-      ? activeTask.blocks.map((b) => ({ ...b, position: [...b.position] as [number, number, number] }))
-      : [{ id: "block-1", position: initialBlock }];
-    blocksRef.current = resetBlocks;
-    if (activeTask) {
-      targetPositionsRef.current = { ...targets, ...targetPositionsRef.current };
-      targetPositionsRef.current.pPin1 = [...targets.pPin1];
-      targetPositionsRef.current.pPin2 = [...targets.pPin2];
-      targetPositionsRef.current.pPallet1 = [...targets.pPallet1];
-      targetPositionsRef.current.pPallet2 = [...targets.pPallet2];
-      targetPositionsRef.current.pPallet3 = [...targets.pPallet3];
-      targetPositionsRef.current.pPallet4 = [...targets.pPallet4];
-      setTargetPositions({ ...targetPositionsRef.current });
+
+    const activeCode = codeOverride ?? code;
+    const { inputs: newInputs, outputs: newOutputs } = extractSignalsFromCode(activeCode);
+    const baseline = codeOverride === undefined ? runBaselineRef.current : null;
+
+    if (baseline) {
+      const snap = baseline.scene;
+      const restoredTargets = Object.fromEntries(
+        Object.entries(snap.targets).map(([k, v]) => [k, [...v] as [number, number, number]])
+      );
+      targetPositionsRef.current = restoredTargets;
+      setTargetPositions(restoredTargets);
+      customTargetsRef.current = [...snap.customTargets];
+      setCustomTargets([...snap.customTargets]);
+      toolRef.current = snap.tool;
+      setTool(snap.tool);
+      tablePositionRef.current = [...snap.tablePosition];
+      setTablePosition([...snap.tablePosition]);
+      const restoredStation: StationConfig = {
+        ...defaultStationConfig,
+        ...snap.station,
+      };
+      stationRef.current = restoredStation;
+      setStation(restoredStation);
+
+      const restoredBlocks = snap.blocks.map((b) => ({
+        ...b,
+        position: [...b.position] as [number, number, number],
+      }));
+      blocksRef.current = restoredBlocks;
+      setBlocks(restoredBlocks);
+
+      const restoredSensors = (snap.sensors || []).map((s) => ({
+        ...s,
+        position: [...s.position] as [number, number, number],
+      }));
+      sensorsRef.current = restoredSensors;
+      setSensors(restoredSensors);
+
+      const restoredOutputs: SignalMap = {
+        ...newOutputs,
+        ...baseline.outputs,
+        doGripper: false,
+        doConveyorRun: restoredStation.conveyorRunning,
+        doConveyorRev: restoredStation.conveyorDirection === -1,
+      };
+      outputsRef.current = restoredOutputs;
+      setOutputs(restoredOutputs);
+
+      const syncedInputs: SignalMap = { ...newInputs };
+      for (const s of restoredSensors) {
+        syncedInputs[s.signalName] = evaluateSensor(s, restoredBlocks);
+      }
+      inputsRef.current = syncedInputs;
+      setInputs(syncedInputs);
+    } else {
+      const syncedInputs: SignalMap = { ...newInputs };
+      for (const s of sensorsRef.current) {
+        syncedInputs[s.signalName] = evaluateSensor(s, blocksRef.current);
+      }
+      setInputs(syncedInputs);
+      inputsRef.current = syncedInputs;
+      setOutputs(newOutputs);
+      outputsRef.current = newOutputs;
+      const resetStation: StationConfig = {
+        ...stationRef.current,
+        conveyorRunning: Boolean(newOutputs.doConveyorRun),
+        conveyorDirection: newOutputs.doConveyorRev ? -1 : 1,
+      };
+      stationRef.current = resetStation;
+      setStation(resetStation);
+
+      const resetBlocks = blocksRef.current.map((b) => {
+        const floorZ = getFloorZ(
+          b.position[0],
+          b.position[1],
+          showTableRef.current,
+          tablePositionRef.current,
+          blocksRef.current,
+          b.id,
+          stationRef.current
+        );
+        return {
+          ...b,
+          position: [b.position[0], b.position[1], floorZ] as [number, number, number],
+        };
+      });
+      blocksRef.current = resetBlocks;
+      setBlocks(resetBlocks);
     }
-    tablePositionRef.current = defaultTablePosition;
-    setTablePosition(defaultTablePosition);
-    setTableEditing(false);
+
+    tcpRef.current = initialPose;
     setStatus("Ready");
-
-    const { inputs: newInputs, outputs: newOutputs } = extractSignalsFromCode(code, activeTask);
-    setInputs(newInputs);
-    inputsRef.current = newInputs;
-    setOutputs(newOutputs);
-    outputsRef.current = newOutputs;
-
     setTcp(initialPose);
     tcpPitchRef.current = -90;
     setTcpPitch(-90);
-    setBlocks(resetBlocks);
     setHeldBlockId(null);
     setSelectedBlockId(null);
+    setSelectedSensorId(null);
     setTarget(undefined);
     setSelectedTarget(undefined);
     setTcpEditing(false);
+    setTableEditing(false);
     replaceTrail([]);
-    setActiveLine(undefined); updateProgramPointer(undefined); isStepMode.current = false;
+    setActiveLine(undefined);
+    updateProgramPointer(undefined);
+    isStepMode.current = false;
     setAwaiting(undefined);
     variablesRef.current = {};
-    undoStackRef.current = [];
-    redoStackRef.current = [];
-    updateUndoRedoState();
-    setConsoleLines(["RAPID Sim gotowy. Stan symulacji zresetowany."]);
+    log("Simulation reset.");
   };
+
   const updateBlockPosition = (id: string, position: [number, number, number]) => {
     const next = blocksRef.current.map((b) => (b.id === id ? { ...b, position } : b));
     blocksRef.current = next;
     setBlocks(next);
   };
+
   const dropBlock = (blockId: string) => {
     clearBlockDropTimer(blockId);
     const gravity = 9810;
     const restitution = 0.2;
     let vz = 0;
     let lastTime = performance.now();
-    const step = (now: number) => {
+    const stepDrop = (now: number) => {
       if (heldBlockIdRef.current === blockId) return;
       const dt = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
@@ -451,7 +758,20 @@ export function App() {
         return;
       }
       const [bx, by, bz] = block.position;
-      const floorZ = getFloorZ(bx, by, showTableRef.current, tablePositionRef.current, blocksRef.current, blockId);
+      const floorZ = getFloorZ(
+        bx,
+        by,
+        showTableRef.current,
+        tablePositionRef.current,
+        blocksRef.current,
+        blockId,
+        stationRef.current
+      );
+      if (bz <= floorZ + 0.5 && Math.abs(vz) <= 10) {
+        updateBlockPosition(blockId, [bx, by, floorZ]);
+        delete dropTimers.current[blockId];
+        return;
+      }
       vz -= gravity * dt;
       let nextZ = bz + vz * dt;
       if (nextZ <= floorZ) {
@@ -466,23 +786,113 @@ export function App() {
         }
       }
       updateBlockPosition(blockId, [bx, by, nextZ]);
-      dropTimers.current[blockId] = window.requestAnimationFrame(step);
+      dropTimers.current[blockId] = window.requestAnimationFrame(stepDrop);
     };
-    dropTimers.current[blockId] = window.requestAnimationFrame(step);
+    dropTimers.current[blockId] = window.requestAnimationFrame(stepDrop);
+  };
+
+  const settleAllBlocks = () => {
+    blocksRef.current.forEach((b) => {
+      if (b.id !== heldBlockIdRef.current) {
+        dropBlock(b.id);
+      }
+    });
+  };
+
+  const updateStation = (patch: Partial<StationConfig>, settle = true) => {
+    pushSceneSnapshot();
+    const next: StationConfig = { ...stationRef.current, ...patch };
+    if (!next.conveyorEnabled) {
+      next.conveyorRunning = false;
+      setOutputs((values) => {
+        const updated = { ...values, doConveyorRun: false };
+        outputsRef.current = updated;
+        return updated;
+      });
+    }
+    const anyModuleEnabled =
+      next.conveyorEnabled || next.palletEnabled || next.feederEnabled || next.scrapBinEnabled;
+    if (anyModuleEnabled && !showTableRef.current) {
+      showTableRef.current = true;
+      setShowTable(true);
+    }
+    stationRef.current = next;
+    setStation(next);
+    if (settle) {
+      settleAllBlocks();
+    }
   };
 
   const getSpawnPosition = (index: number): [number, number, number] => {
+    const st = stationRef.current;
+    const isSpotFree = (x: number, y: number) =>
+      !blocksRef.current.some((b) => Math.hypot(b.position[0] - x, b.position[1] - y) < 42);
+
     if (showTableRef.current) {
       const [tableX, tableY] = tablePositionRef.current;
-      const holeCols = [-270, -180, -90, 0, 90, 180, 270];
+      const moduleCandidates: [number, number][] = [];
+      if (st.feederEnabled) {
+        moduleCandidates.push([
+          tableX + stationLayout.feeder.nestLocalX,
+          tableY + stationLayout.feeder.nestLocalY,
+        ]);
+      }
+      if (st.conveyorEnabled) {
+        const entryLocalX =
+          st.conveyorDirection === 1
+            ? stationLayout.conveyor.beltMinLocalX + 20
+            : stationLayout.conveyor.beltMaxLocalX - 20;
+        moduleCandidates.push([tableX + entryLocalX, tableY + stationLayout.conveyor.localY]);
+      }
+      if (st.palletEnabled) {
+        const { localX, localY, cols, rows, spacingX, spacingY } = stationLayout.pallet;
+        for (let r = 0; r < rows; r += 1) {
+          for (let c = 0; c < cols; c += 1) {
+            moduleCandidates.push([
+              tableX + localX + (c - (cols - 1) / 2) * spacingX,
+              tableY + localY + ((rows - 1) / 2 - r) * spacingY,
+            ]);
+          }
+        }
+      }
+      for (const [cx, cy] of moduleCandidates) {
+        if (isSpotFree(cx, cy)) {
+          const cz = getFloorZ(cx, cy, true, tablePositionRef.current, blocksRef.current, undefined, st);
+          return [cx, cy, cz];
+        }
+      }
+
+      const holeCols = [-360, -270, -180, -90, 0, 90, 180, 270, 360];
       const holeRows = [135, 45, -45, -135];
       const col = index % holeCols.length;
       const row = Math.floor(index / holeCols.length) % holeRows.length;
-      return [tableX + holeCols[col], tableY + holeRows[row], tableConfig.topZ + 35];
+      const sx = tableX + holeCols[col];
+      const sy = tableY + holeRows[row];
+      const sz = getFloorZ(
+        sx,
+        sy,
+        true,
+        tablePositionRef.current,
+        blocksRef.current,
+        undefined,
+        stationRef.current
+      );
+      return [sx, sy, sz];
     }
     const col = index % 5;
     const row = Math.floor(index / 5);
-    return [-160 + col * 80, 300 + row * 80, 35];
+    const sx = -160 + col * 80;
+    const sy = 300 + row * 80;
+    const sz = getFloorZ(
+      sx,
+      sy,
+      false,
+      tablePositionRef.current,
+      blocksRef.current,
+      undefined,
+      stationRef.current
+    );
+    return [sx, sy, sz];
   };
 
   const addBlock = () => {
@@ -492,6 +902,7 @@ export function App() {
     const newBlock: BlockItem = {
       id: `block-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       position: spawnPos,
+      material: nextIndex % 2 === 1 ? "metal" : "plastic",
     };
     const next = [...blocksRef.current, newBlock];
     blocksRef.current = next;
@@ -500,11 +911,11 @@ export function App() {
     setSelectedTarget(undefined);
     setTcpEditing(false);
     setTableEditing(false);
-    log(`Dodano blok #${next.length} w [${spawnPos.map((v) => Math.round(v)).join(", ")}] mm.`);
+    log(`Added block #${next.length} at [${spawnPos.map((v) => Math.round(v)).join(", ")}] mm.`);
   };
 
   const setBlockCount = (count: number) => {
-    const targetCount = Math.max(0, Math.min(28, count));
+    const targetCount = Math.max(0, Math.min(blockConfig.maxBlocks, count));
     const current = blocksRef.current;
     if (targetCount === current.length) return;
     pushSceneSnapshot();
@@ -514,11 +925,12 @@ export function App() {
         next.push({
           id: `block-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`,
           position: getSpawnPosition(i),
+          material: i % 2 === 1 ? "metal" : "plastic",
         });
       }
       blocksRef.current = next;
       setBlocks(next);
-      log(`Ustawiono liczbe blokow: ${next.length}.`);
+      log(`Block count set to ${next.length}.`);
     } else {
       const next = current.slice(0, targetCount);
       if (heldBlockIdRef.current && !next.some((b) => b.id === heldBlockIdRef.current)) {
@@ -530,8 +942,22 @@ export function App() {
       }
       blocksRef.current = next;
       setBlocks(next);
-      log(`Ustawiono liczbe blokow: ${next.length}.`);
+      log(`Block count set to ${next.length}.`);
     }
+  };
+
+  const toggleBlockMaterial = (id: string) => {
+    pushSceneSnapshot();
+    const next = blocksRef.current.map((b) =>
+      b.id === id
+        ? { ...b, material: (b.material === "metal" ? "plastic" : "metal") as "metal" | "plastic" }
+        : b
+    );
+    blocksRef.current = next;
+    setBlocks(next);
+    setContextMenu(undefined);
+    const updated = next.find((b) => b.id === id);
+    log(`Block material set to ${updated?.material ?? "plastic"}.`);
   };
 
   const removeBlock = (id: string) => {
@@ -548,11 +974,187 @@ export function App() {
     blocksRef.current = next;
     setBlocks(next);
     setContextMenu(undefined);
-    log("Usunieto blok.");
+    log("Removed block.");
+  };
+
+  const nextFreeSensorSignalName = (existing: SensorItem[]): string => {
+    const used = new Set(existing.map((s) => s.signalName.toLowerCase()));
+    let n = 1;
+    while (used.has(`disensor${n}`)) n += 1;
+    return `diSensor${n}`;
+  };
+
+  const getSensorSpawnPosition = (index: number, existing: SensorItem[]): [number, number, number] => {
+    const isSpotFree = (x: number, y: number) =>
+      !existing.some((s) => Math.hypot(s.position[0] - x, s.position[1] - y) < 42);
+
+    if (showTableRef.current) {
+      const [tableX, tableY] = tablePositionRef.current;
+      const candidates: [number, number][] = [
+        [tableX + 90, tableY - 165],
+        [tableX - 205, tableY - 65],
+        [tableX + 250, tableY + 12],
+        [tableX - 30, tableY + 85],
+        [tableX - 320, tableY + 15],
+        [tableX + 310, tableY - 165],
+      ];
+      for (const [cx, cy] of candidates) {
+        if (isSpotFree(cx, cy)) {
+          const cz = getSensorSurfaceZ(cx, cy, true, tablePositionRef.current, stationRef.current);
+          return [cx, cy, cz];
+        }
+      }
+      const gx = tableX - 240 + (index % 6) * 95;
+      const gy = tableY - 160 + (Math.floor(index / 6) % 4) * 105;
+      return [
+        gx,
+        gy,
+        getSensorSurfaceZ(gx, gy, true, tablePositionRef.current, stationRef.current),
+      ];
+    }
+    const fx = -160 + (index % 5) * 80;
+    const fy = 260 + Math.floor(index / 5) * 75;
+    return [fx, fy, getSensorSurfaceZ(fx, fy, false, tablePositionRef.current, stationRef.current)];
+  };
+
+  const addSensor = () => {
+    if (sensorsRef.current.length >= sensorConfig.maxSensors) {
+      log(`Maximum ${sensorConfig.maxSensors} sensors reached.`);
+      return;
+    }
+    pushSceneSnapshot();
+    const signalName = nextFreeSensorSignalName(sensorsRef.current);
+    const spawnPos = getSensorSpawnPosition(sensorsRef.current.length, sensorsRef.current);
+    const newSensor: SensorItem = {
+      id: `sensor-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      signalName,
+      position: spawnPos,
+      rotationDeg: sensorsRef.current.length === 1 ? 270 : 0,
+      mode: "detection",
+      targetMaterial: "metal",
+      rangeMm: sensorConfig.defaultRangeMm,
+    };
+    const next = [...sensorsRef.current, newSensor];
+    sensorsRef.current = next;
+    setSensors(next);
+    setSelectedSensorId(newSensor.id);
+    setSelectedBlockId(null);
+    setSelectedTarget(undefined);
+    setTcpEditing(false);
+    setTableEditing(false);
+    const active = evaluateSensor(newSensor, blocksRef.current);
+    setInputs((prev) => {
+      const updated = { ...prev, [signalName]: active };
+      inputsRef.current = updated;
+      return updated;
+    });
+    log(`Added sensor ${signalName} (Detection mode) at [${spawnPos.map((v) => Math.round(v)).join(", ")}] mm.`);
+  };
+
+  const updateSensorPosition = (id: string, position: [number, number, number]) => {
+    const next = sensorsRef.current.map((s) => (s.id === id ? { ...s, position } : s));
+    sensorsRef.current = next;
+    setSensors(next);
+  };
+
+  const updateSensorRotation = (id: string, rotationDeg: number) => {
+    const normalized = ((Math.round(rotationDeg) % 360) + 360) % 360;
+    const next = sensorsRef.current.map((s) =>
+      s.id === id ? { ...s, rotationDeg: normalized } : s
+    );
+    sensorsRef.current = next;
+    setSensors(next);
+  };
+
+  const rotateSensor = (id: string, deltaDeg = 45) => {
+    pushSceneSnapshot();
+    let updatedSensor: SensorItem | undefined;
+    const next = sensorsRef.current.map((s) => {
+      if (s.id !== id) return s;
+      const nextDeg = ((((s.rotationDeg ?? 0) + deltaDeg) % 360) + 360) % 360;
+      updatedSensor = { ...s, rotationDeg: nextDeg };
+      return updatedSensor;
+    });
+    sensorsRef.current = next;
+    setSensors(next);
+    setContextMenu(undefined);
+    if (updatedSensor) {
+      log(`Sensor ${updatedSensor.signalName}: rotated to ${updatedSensor.rotationDeg}°.`);
+    }
+  };
+
+  const toggleSensorMode = (id: string) => {
+    pushSceneSnapshot();
+    let updatedSensor: SensorItem | undefined;
+    const next = sensorsRef.current.map((s) => {
+      if (s.id !== id) return s;
+      const nextMode: SensorItem["mode"] = s.mode === "detection" ? "material" : "detection";
+      updatedSensor = { ...s, mode: nextMode };
+      return updatedSensor;
+    });
+    sensorsRef.current = next;
+    setSensors(next);
+    setContextMenu(undefined);
+    if (updatedSensor) {
+      log(
+        `Sensor ${updatedSensor.signalName}: switched to ${
+          updatedSensor.mode === "detection"
+            ? "Detection mode"
+            : `Material mode (${updatedSensor.targetMaterial})`
+        }.`
+      );
+    }
+  };
+
+  const toggleSensorMaterial = (id: string) => {
+    pushSceneSnapshot();
+    let updatedSensor: SensorItem | undefined;
+    const next = sensorsRef.current.map((s) => {
+      if (s.id !== id) return s;
+      const nextMat = s.targetMaterial === "metal" ? "plastic" : "metal";
+      updatedSensor = { ...s, targetMaterial: nextMat };
+      return updatedSensor;
+    });
+    sensorsRef.current = next;
+    setSensors(next);
+    setContextMenu(undefined);
+    if (updatedSensor) {
+      log(`Sensor ${updatedSensor.signalName}: target material set to ${updatedSensor.targetMaterial}.`);
+    }
+  };
+
+  const removeSensor = (id: string) => {
+    const targetSensor = sensorsRef.current.find((s) => s.id === id);
+    if (!targetSensor) return;
+    pushSceneSnapshot();
+    const next = sensorsRef.current.filter((s) => s.id !== id);
+    sensorsRef.current = next;
+    setSensors(next);
+    if (selectedSensorId === id) {
+      setSelectedSensorId(null);
+    }
+    setContextMenu(undefined);
+    const codeSignals = extractSignalsFromCode(code).inputs;
+    setInputs((prev) => {
+      const updated = { ...prev };
+      const stillReferencedInCode = Object.keys(codeSignals).some(
+        (k) => k.toLowerCase() === targetSensor.signalName.toLowerCase()
+      );
+      if (!stillReferencedInCode) {
+        delete updated[targetSensor.signalName];
+      }
+      inputsRef.current = updated;
+      return updated;
+    });
+    log(`Removed sensor ${targetSensor.signalName}.`);
   };
 
   const setGripperOutput = (closed: boolean) => {
-    setOutputs((values) => ({ ...values, doGripper: closed }));
+    setOutputs((values) => {
+      const updated = { ...values, doGripper: closed };
+      outputsRef.current = updated;
+      return updated;
+    });
     if (toolRef.current !== "gripper") return;
     if (closed) {
       clearAllDropTimers();
@@ -560,7 +1162,11 @@ export function App() {
       let closest: BlockItem | null = null;
       let minDist = Infinity;
       for (const b of blocksRef.current) {
-        const d = Math.hypot(current[0] - b.position[0], current[1] - b.position[1], current[2] - b.position[2]);
+        const d = Math.hypot(
+          current[0] - b.position[0],
+          current[1] - b.position[1],
+          current[2] - b.position[2]
+        );
         if (d < minDist) {
           minDist = d;
           closest = b;
@@ -571,16 +1177,62 @@ export function App() {
         heldBlockIdRef.current = closest.id;
         setHeldBlockId(closest.id);
         updateBlockPosition(closest.id, current);
-        log("Chwytak zamkniety: blok pobrany.");
+        log("Gripper closed: block grasped.");
       } else {
-        log("Chwytak zamkniety: brak bloku przy TCP.");
+        log("Gripper closed: no block near TCP.");
       }
     } else if (heldBlockIdRef.current) {
       const releasedId = heldBlockIdRef.current;
       heldBlockIdRef.current = null;
       setHeldBlockId(null);
-      log("Chwytak otwarty: blok odlozony.");
+      log("Gripper opened: block released.");
       dropBlock(releasedId);
+    }
+  };
+
+  const scheduleNext = () => {
+    if (cancelled.current) return;
+    syncStepsRef.current += 1;
+    if (syncStepsRef.current >= 20) {
+      syncStepsRef.current = 0;
+      timer.current = window.requestAnimationFrame(() => next());
+    } else {
+      next();
+    }
+  };
+
+  const buildEvalContext = () => ({
+    variables: variablesRef.current,
+    targetLibrary: targetPositionsRef.current,
+    inputs: inputsRef.current,
+    outputs: outputsRef.current,
+    currentTcp: tcpRef.current,
+    functions: functionsRef.current,
+  });
+
+  const applyOutputSignal = (signalName: string, nextVal: boolean) => {
+    ensureRunBaseline();
+    const key = signalName.toLowerCase();
+    if (key === "dogripper") {
+      setGripperOutput(nextVal);
+      return;
+    }
+    setOutputs((values) => {
+      const updated = setSignalValue(values, signalName, nextVal);
+      outputsRef.current = updated;
+      return updated;
+    });
+    if (key === "doconveyorrun") {
+      const nextStation: StationConfig = { ...stationRef.current, conveyorRunning: nextVal };
+      stationRef.current = nextStation;
+      setStation(nextStation);
+    } else if (key === "doconveyorrev") {
+      const nextStation: StationConfig = {
+        ...stationRef.current,
+        conveyorDirection: nextVal ? -1 : 1,
+      };
+      stationRef.current = nextStation;
+      setStation(nextStation);
     }
   };
 
@@ -588,12 +1240,12 @@ export function App() {
     setActiveLine(command.line);
     updateProgramPointer(command.line);
 
-    const finishCmd = (andNext: boolean = true) => {
+    const finishCmd = (andNext = true) => {
       if (isStepMode.current) {
         setStatus("Paused");
         isStepMode.current = false;
       } else if (andNext) {
-        next();
+        scheduleNext();
       }
     };
 
@@ -604,12 +1256,7 @@ export function App() {
     }
 
     if (command.type === "jumpIfFalse") {
-      const condVal = evaluateExpression(command.expr, {
-        variables: variablesRef.current,
-        targetLibrary: targetPositionsRef.current,
-        inputs: inputsRef.current,
-        outputs: outputsRef.current,
-      });
+      const condVal = evaluateExpression(command.expr, buildEvalContext());
       if (!condVal) {
         pc.current = command.targetIndex;
       }
@@ -618,12 +1265,7 @@ export function App() {
     }
 
     if (command.type === "log") {
-      const text = formatTPWrite(command, {
-        variables: variablesRef.current,
-        targetLibrary: targetPositionsRef.current,
-        inputs: inputsRef.current,
-        outputs: outputsRef.current,
-      });
+      const text = formatTPWrite(command, buildEvalContext());
       log(text);
       finishCmd(true);
       return;
@@ -636,104 +1278,79 @@ export function App() {
     }
 
     if (command.type === "output") {
-      if (command.signal === "doGripper") {
-        setGripperOutput(command.value);
-      } else if (command.signal === "do_ChwytakON") {
-        setOutputs((values) => ({ ...values, do_ChwytakON: command.value, ...(command.value ? { doGripper: true, do_ChwytakOFF: false } : {}) }));
-        outputsRef.current["do_ChwytakON"] = command.value;
-        if (command.value) {
-          outputsRef.current["doGripper"] = true;
-          outputsRef.current["do_ChwytakOFF"] = false;
-          setGripperOutput(true);
-        }
-      } else if (command.signal === "do_ChwytakOFF") {
-        setOutputs((values) => ({ ...values, do_ChwytakOFF: command.value, ...(command.value ? { doGripper: false, do_ChwytakON: false } : {}) }));
-        outputsRef.current["do_ChwytakOFF"] = command.value;
-        if (command.value) {
-          outputsRef.current["doGripper"] = false;
-          outputsRef.current["do_ChwytakON"] = false;
-          setGripperOutput(false);
-        }
-      } else {
-        setOutputs((values) => ({ ...values, [command.signal]: command.value }));
-        outputsRef.current[command.signal] = command.value;
-      }
-      log(`${command.value ? "Set" : "Reset"} ${command.signal}`);
+      const resolvedVal = command.valueExpr
+        ? Boolean(evaluateExpression(command.valueExpr, buildEvalContext()))
+        : Boolean(command.value);
+      applyOutputSignal(command.signal, resolvedVal);
+      log(`${resolvedVal ? "Set" : "Reset"} ${command.signal}`);
+      finishCmd(true);
+      return;
+    }
+
+    if (command.type === "invertOutput") {
+      const currentVal = Boolean(getSignalValue(outputsRef.current, command.signal));
+      const nextVal = !currentVal;
+      applyOutputSignal(command.signal, nextVal);
+      log(`InvertDO ${command.signal} -> ${nextVal ? 1 : 0}`);
       finishCmd(true);
       return;
     }
 
     if (command.type === "pulse") {
-      setOutputs((values) => ({ ...values, [command.signal]: true }));
-      outputsRef.current[command.signal] = true;
-      if (command.signal === "do_ChwytakON") {
-        setGripperOutput(true);
-      } else if (command.signal === "do_ChwytakOFF") {
-        setGripperOutput(false);
-      }
-      log(`PulseDO ${command.signal} (${command.length}s)`);
-      const pulseMs = Math.max(40, (command.length * 1000) / Math.max(0.2, speedOverrideRef.current / 100));
-      window.setTimeout(() => {
-        setOutputs((values) => ({ ...values, [command.signal]: false }));
-        outputsRef.current[command.signal] = false;
+      const pulseSecs = command.lengthExpr
+        ? Math.max(0.04, Number(evaluateExpression(command.lengthExpr, buildEvalContext())) || command.length)
+        : command.length;
+      applyOutputSignal(command.signal, true);
+      log(`PulseDO ${command.signal} (${pulseSecs}s)`);
+      const pulseMs = Math.max(
+        40,
+        (pulseSecs * 1000) / Math.max(0.2, speedOverrideRef.current / 100)
+      );
+      const pulseId = window.setTimeout(() => {
+        applyOutputSignal(command.signal, false);
       }, pulseMs);
+      pulseTimers.current.push(pulseId);
       finishCmd(true);
       return;
     }
 
     if (command.type === "increment") {
       const varKey = command.variable.toLowerCase();
-      const step = command.stepExpr
-        ? evaluateExpression(command.stepExpr, { variables: variablesRef.current, targetLibrary: targetPositionsRef.current, inputs: inputsRef.current, outputs: outputsRef.current })
-        : 1;
+      const stepVal = command.stepExpr ? evaluateExpression(command.stepExpr, buildEvalContext()) : 1;
       const currentVal = typeof variablesRef.current[varKey] === "number" ? variablesRef.current[varKey] : 0;
-      variablesRef.current[varKey] = currentVal + (Number(step) || 1);
-      log(`Incr ${command.variable}`);
+      variablesRef.current[varKey] = currentVal + (Number(stepVal) || 1);
+      log(`Incr ${command.variable} -> ${variablesRef.current[varKey]}`);
       finishCmd(true);
       return;
     }
 
     if (command.type === "decrement") {
       const varKey = command.variable.toLowerCase();
-      const step = command.stepExpr
-        ? evaluateExpression(command.stepExpr, { variables: variablesRef.current, targetLibrary: targetPositionsRef.current, inputs: inputsRef.current, outputs: outputsRef.current })
-        : 1;
+      const stepVal = command.stepExpr ? evaluateExpression(command.stepExpr, buildEvalContext()) : 1;
       const currentVal = typeof variablesRef.current[varKey] === "number" ? variablesRef.current[varKey] : 0;
-      variablesRef.current[varKey] = currentVal - (Number(step) || 1);
-      log(`Decr ${command.variable}`);
+      variablesRef.current[varKey] = currentVal - (Number(stepVal) || 1);
+      log(`Decr ${command.variable} -> ${variablesRef.current[varKey]}`);
       finishCmd(true);
       return;
     }
 
     if (command.type === "clear") {
-      const varKey = command.variable.toLowerCase();
-      variablesRef.current[varKey] = 0;
+      variablesRef.current[command.variable.toLowerCase()] = 0;
       log(`Clear ${command.variable}`);
       finishCmd(true);
       return;
     }
 
     if (command.type === "assign") {
-      const varKey = command.variable.toLowerCase();
-      const val = evaluateExpression(command.expr, {
-        variables: variablesRef.current,
-        targetLibrary: targetPositionsRef.current,
-        inputs: inputsRef.current,
-        outputs: outputsRef.current,
-      });
-      variablesRef.current[varKey] = val;
+      const val = evaluateExpression(command.expr, buildEvalContext());
+      setVariableByPath(variablesRef.current, command.variable, val, targetPositionsRef.current);
       finishCmd(true);
       return;
     }
 
     if (command.type === "add") {
       const varKey = command.variable.toLowerCase();
-      const val = evaluateExpression(command.expr, {
-        variables: variablesRef.current,
-        targetLibrary: targetPositionsRef.current,
-        inputs: inputsRef.current,
-        outputs: outputsRef.current,
-      });
+      const val = evaluateExpression(command.expr, buildEvalContext());
       const currentVal = typeof variablesRef.current[varKey] === "number" ? variablesRef.current[varKey] : 0;
       variablesRef.current[varKey] = currentVal + (Number(val) || 0);
       finishCmd(true);
@@ -741,11 +1358,43 @@ export function App() {
     }
 
     if (command.type === "stop") {
-      setStatus("Completed");
-      updateProgramPointer(undefined);
-      log("Program zatrzymany przez Stop.");
+      if (command.exitProgram) {
+        setStatus("Completed");
+        setActiveLine(undefined);
+        updateProgramPointer(undefined);
+        isStepMode.current = false;
+        log(`Program exited at line ${command.line}.`);
+      } else {
+        setStatus("Paused");
+        log(`Program paused by Stop at line ${command.line}.`);
+      }
       return;
     }
+
+    const startMaxTimeout = (maxTimeExpr?: string, timeFlagVar?: string, label?: string) => {
+      if (timeFlagVar) variablesRef.current[timeFlagVar.toLowerCase()] = false;
+      if (!maxTimeExpr) return;
+      const secs = Math.max(0.04, Number(evaluateExpression(maxTimeExpr, buildEvalContext())) || 0);
+      const waitMs = Math.max(40, (secs * 1000) / Math.max(0.2, speedOverrideRef.current / 100));
+      maxWaitTimerRef.current = window.setTimeout(() => {
+        if (cancelled.current) return;
+        maxWaitTimerRef.current = undefined;
+        if (waitPollTimerRef.current) {
+          window.clearInterval(waitPollTimerRef.current);
+          waitPollTimerRef.current = undefined;
+        }
+        if (timeFlagVar) variablesRef.current[timeFlagVar.toLowerCase()] = true;
+        setAwaiting(undefined);
+        setStatus("Running");
+        log(`${label || "Wait"} timed out (${secs}s). Resuming.`);
+        if (isStepMode.current) {
+          setStatus("Paused");
+          isStepMode.current = false;
+        } else {
+          next();
+        }
+      }, waitMs);
+    };
 
     if (command.type === "waitInput") {
       const currentVal = getSignalValue(inputsRef.current, command.signal);
@@ -754,43 +1403,69 @@ export function App() {
         inputsRef.current = setSignalValue(inputsRef.current, command.signal, false);
       }
       if (currentVal === command.value) {
+        if (command.timeFlagVar) variablesRef.current[command.timeFlagVar.toLowerCase()] = false;
         finishCmd(true);
         return;
       }
-      setAwaiting({ signal: command.signal, value: command.value });
+      setAwaiting({ signal: command.signal, value: command.value, timeFlagVar: command.timeFlagVar });
       setStatus("Waiting for DI");
-      log(`Oczekiwanie na sygnał DI: ${command.signal} = ${command.value ? 1 : 0}`);
+      log(`Waiting for DI: ${command.signal} = ${command.value ? 1 : 0}`);
+      startMaxTimeout(command.maxTimeExpr, command.timeFlagVar, `WaitDI ${command.signal}`);
       return;
     }
 
     if (command.type === "waitOutput") {
-      if (outputsRef.current[command.signal] === command.value) {
+      if (getSignalValue(outputsRef.current, command.signal) === command.value) {
+        if (command.timeFlagVar) variablesRef.current[command.timeFlagVar.toLowerCase()] = false;
         finishCmd(true);
         return;
       }
-      setAwaiting({ signal: command.signal, value: command.value });
+      setAwaiting({ signal: command.signal, value: command.value, timeFlagVar: command.timeFlagVar });
       setStatus("Waiting for DI");
-      log(`Oczekiwanie: ${command.signal} = ${command.value ? 1 : 0}`);
+      log(`Waiting for DO: ${command.signal} = ${command.value ? 1 : 0}`);
+      startMaxTimeout(command.maxTimeExpr, command.timeFlagVar, `WaitDO ${command.signal}`);
+      return;
+    }
+
+    if (command.type === "waitUntil") {
+      if (evaluateExpression(command.expr, buildEvalContext())) {
+        if (command.timeFlagVar) variablesRef.current[command.timeFlagVar.toLowerCase()] = false;
+        finishCmd(true);
+        return;
+      }
+      setAwaiting({ expr: command.expr, timeFlagVar: command.timeFlagVar });
+      setStatus("Waiting for DI");
+      log(`WaitUntil: ${command.expr}`);
+      startMaxTimeout(command.maxTimeExpr, command.timeFlagVar, "WaitUntil");
       return;
     }
 
     if (command.type === "wait") {
-      const waitMs = Math.max(40, (command.seconds * 1000) / Math.max(0.2, speedOverrideRef.current / 100));
+      syncStepsRef.current = 0;
+      const evaluated = command.secondsExpr
+        ? Number(evaluateExpression(command.secondsExpr, buildEvalContext()))
+        : command.seconds;
+      const secs = isNaN(evaluated) ? command.seconds : Math.max(0, evaluated);
+      const waitMs = Math.max(40, (secs * 1000) / Math.max(0.2, speedOverrideRef.current / 100));
       timer.current = window.setTimeout(() => finishCmd(true), waitMs);
       return;
     }
 
     if (command.type === "move") {
+      syncStepsRef.current = 0;
       setTarget(command.target);
-      const baseDest =
-        command.target.toLowerCase() === "crobt"
-          ? [...tcpRef.current]
-          : targetPositionsRef.current[command.target] || targets[command.target] || defaultTcp;
-      let destination: [number, number, number] = [baseDest[0], baseDest[1], baseDest[2]];
+      const resolvePointByName = (name: string): [number, number, number] => {
+        if (name.toLowerCase() === "crobt") return [...tcpRef.current];
+        const varPos = extractPosFromValue(variablesRef.current[name.toLowerCase()]);
+        if (varPos) return varPos;
+        return [...(targetPositionsRef.current[name] || targets[name] || defaultTcp)];
+      };
+      const ctx = buildEvalContext();
+      let destination: [number, number, number] = resolvePointByName(command.target);
       if (command.targetOffsetExpr) {
-        const dx = Number(evaluateExpression(command.targetOffsetExpr[0], { variables: variablesRef.current, targetLibrary: targetPositionsRef.current, inputs: inputsRef.current, outputs: outputsRef.current })) || 0;
-        const dy = Number(evaluateExpression(command.targetOffsetExpr[1], { variables: variablesRef.current, targetLibrary: targetPositionsRef.current, inputs: inputsRef.current, outputs: outputsRef.current })) || 0;
-        const rawDz = Number(evaluateExpression(command.targetOffsetExpr[2], { variables: variablesRef.current, targetLibrary: targetPositionsRef.current, inputs: inputsRef.current, outputs: outputsRef.current })) || 0;
+        const dx = Number(evaluateExpression(command.targetOffsetExpr[0], ctx)) || 0;
+        const dy = Number(evaluateExpression(command.targetOffsetExpr[1], ctx)) || 0;
+        const rawDz = Number(evaluateExpression(command.targetOffsetExpr[2], ctx)) || 0;
         const dz = command.isRelTool && rawDz < 0 ? -rawDz : rawDz;
         destination = [destination[0] + dx, destination[1] + dy, destination[2] + dz];
       } else if (command.targetOffset) {
@@ -810,15 +1485,15 @@ export function App() {
           destination[2] + wobj.uframe[2],
         ];
       }
+      destination = clampToReach(destination);
 
       let viaPosition: [number, number, number] = [0, 0, 0];
       if (command.kind === "MoveC" && command.via) {
-        const baseVia = targetPositionsRef.current[command.via] || targets[command.via] || defaultTcp;
-        viaPosition = [...baseVia];
+        viaPosition = resolvePointByName(command.via);
         if (command.viaOffsetExpr) {
-          const dx = Number(evaluateExpression(command.viaOffsetExpr[0], { variables: variablesRef.current, targetLibrary: targetPositionsRef.current, inputs: inputsRef.current, outputs: outputsRef.current })) || 0;
-          const dy = Number(evaluateExpression(command.viaOffsetExpr[1], { variables: variablesRef.current, targetLibrary: targetPositionsRef.current, inputs: inputsRef.current, outputs: outputsRef.current })) || 0;
-          const dz = Number(evaluateExpression(command.viaOffsetExpr[2], { variables: variablesRef.current, targetLibrary: targetPositionsRef.current, inputs: inputsRef.current, outputs: outputsRef.current })) || 0;
+          const dx = Number(evaluateExpression(command.viaOffsetExpr[0], ctx)) || 0;
+          const dy = Number(evaluateExpression(command.viaOffsetExpr[1], ctx)) || 0;
+          const dz = Number(evaluateExpression(command.viaOffsetExpr[2], ctx)) || 0;
           viaPosition = [viaPosition[0] + dx, viaPosition[1] + dy, viaPosition[2] + dz];
         } else if (command.viaOffset) {
           viaPosition = [
@@ -835,12 +1510,22 @@ export function App() {
             viaPosition[2] + wobj.uframe[2],
           ];
         }
+        viaPosition = clampToReach(viaPosition);
       }
 
+      let commandedSpeed = command.speed || (command.kind === "MoveJ" ? 250 : 100);
+      if (command.speedExpr && variablesRef.current[command.speedExpr.toLowerCase()] !== undefined) {
+        const sVar = variablesRef.current[command.speedExpr.toLowerCase()];
+        if (Array.isArray(sVar) && typeof sVar[0] === "number") commandedSpeed = sVar[0] || commandedSpeed;
+        else if (typeof sVar === "number") commandedSpeed = sVar || commandedSpeed;
+      }
       const start = tcpRef.current;
       const started = performance.now();
-      const dist = Math.hypot(destination[0] - start[0], destination[1] - start[1], destination[2] - start[2]);
-      const commandedSpeed = command.speed || (command.kind === "MoveJ" ? 250 : 100);
+      const dist = Math.hypot(
+        destination[0] - start[0],
+        destination[1] - start[1],
+        destination[2] - start[2]
+      );
       const speedFactor = Math.max(0.1, speedOverrideRef.current / 100);
       const rawDuration = (dist / (commandedSpeed * speedFactor)) * 1000;
       const duration = Math.min(2200, Math.max(120, rawDuration));
@@ -849,13 +1534,14 @@ export function App() {
         if (cancelled.current) return;
         const ratio = Math.min((now - started) / duration, 1);
         const smooth = ratio * ratio * (3 - 2 * ratio);
-        const position = command.kind === "MoveC"
-          ? moveCPosition(start, viaPosition, destination, smooth)
-          : ([
-              start[0] + (destination[0] - start[0]) * smooth,
-              start[1] + (destination[1] - start[1]) * smooth,
-              start[2] + (destination[2] - start[2]) * smooth,
-            ] as [number, number, number]);
+        const position =
+          command.kind === "MoveC"
+            ? moveCPosition(start, viaPosition, destination, smooth)
+            : ([
+                start[0] + (destination[0] - start[0]) * smooth,
+                start[1] + (destination[1] - start[1]) * smooth,
+                start[2] + (destination[2] - start[2]) * smooth,
+              ] as [number, number, number]);
         tcpRef.current = position;
         setTcp(position);
         if (heldBlockIdRef.current) updateBlockPosition(heldBlockIdRef.current, position);
@@ -863,84 +1549,110 @@ export function App() {
         if (ratio < 1) {
           timer.current = window.requestAnimationFrame(animate);
         } else {
-          log(`${command.kind} ${command.target}${command.targetOffset ? " (Offs)" : ""}${command.wobj ? ` [${command.wobj}]` : ""}`);
-          finishCmd(true);
+          log(
+            `${command.kind} ${command.target}${command.targetOffset ? " (Offs)" : ""}${
+              command.wobj ? ` [${command.wobj}]` : ""
+            }`
+          );
+          if (isStepMode.current) {
+            setStatus("Paused");
+            isStepMode.current = false;
+          } else {
+            timer.current = window.requestAnimationFrame(() => next());
+          }
         }
       };
       timer.current = window.requestAnimationFrame(animate);
       return;
     }
   };
+
   const next = () => {
     if (cancelled.current) return;
     const command = commands.current[pc.current++];
     if (!command) {
       setStatus("Completed");
-      setActiveLine(undefined); updateProgramPointer(undefined); isStepMode.current = false;
+      setActiveLine(undefined);
       updateProgramPointer(undefined);
-      log("Program zakonczony.");
+      isStepMode.current = false;
+      log("Program completed.");
       return;
     }
     execute(command);
   };
-  const run = () => {
+
+  const prepareCompilation = () => {
     const result = compile(code, targetPositionsRef.current);
     if (result.error) {
       if (result.errorLine) setEditorErrorMarker(result.errorLine, result.error);
       setStatus("Error");
-      log(`BLAD: ${result.error}`);
-      return;
+      log(`ERROR: ${result.error}`);
+      return null;
+    }
+    if (result.codeTargets && Object.keys(result.codeTargets).length > 0) {
+      const merged = { ...result.codeTargets, ...targetPositionsRef.current };
+      targetPositionsRef.current = merged;
+      setTargetPositions(merged);
     }
     clearEditorMarkers();
+    commands.current = result.commands;
+    compiledCodeRef.current = code;
+    variablesRef.current = { ...(result.initialVariables ?? {}) };
+    functionsRef.current = result.functions ?? {};
+    pc.current = 0;
+    syncStepsRef.current = 0;
+    return result;
+  };
+
+  const run = () => {
+    // Resume from pause if program was compiled on current code and hasn't finished
+    if (
+      status === "Paused" &&
+      compiledCodeRef.current === code &&
+      pc.current > 0 &&
+      pc.current <= commands.current.length
+    ) {
+      clearTimer();
+      cancelled.current = false;
+      isStepMode.current = false;
+      syncStepsRef.current = 0;
+      setStatus("Running");
+      log("--- Resumed program ---");
+      next();
+      return;
+    }
+
+    if (!prepareCompilation()) return;
+    ensureRunBaseline();
     clearTimer();
     cancelled.current = false;
     isStepMode.current = false;
-    commands.current = result.commands;
-    variablesRef.current = { ...(result.initialVariables ?? {}) };
-    pc.current = 0;
     replaceTrail([tcpRef.current]);
     setStatus("Running");
-    log("--- Uruchomiono program ---");
+    log("--- Program started ---");
     next();
   };
-  const stop = () => { clearTimer(); cancelled.current = true; setStatus("Paused"); log("Wykonanie wstrzymane."); };
 
-  // Resume program execution when the awaited signal condition is met
-  useEffect(() => {
-    if (status !== "Waiting for DI" || !awaiting) return;
-    const inVal = getSignalValue(inputs, awaiting.signal);
-    const outVal = getSignalValue(outputs, awaiting.signal);
-    const currentVal = inVal !== undefined ? inVal : outVal;
-
-    if (currentVal === awaiting.value) {
-      setAwaiting(undefined);
-      setStatus("Running");
-      log(`Otrzymano sygnał ${awaiting.signal} = ${awaiting.value ? 1 : 0}. Wznowienie programu.`);
-      if (isStepMode.current) {
-        setStatus("Paused");
-        isStepMode.current = false;
-      } else {
-        next();
-      }
-    }
-  }, [inputs, outputs, awaiting, status]);
-
+  const pause = () => {
+    if (status !== "Running" && status !== "Waiting for DI") return;
+    clearTimer();
+    cancelled.current = true;
+    setAwaiting(undefined);
+    setStatus("Paused");
+    log("Execution paused.");
+  };
 
   const step = () => {
-    if (status === "Ready" || status === "Completed" || status === "Error" || pc.current === 0) {
-      const result = compile(code, targetPositionsRef.current);
-      if (result.error) {
-        if (result.errorLine) setEditorErrorMarker(result.errorLine, result.error);
-        setStatus("Error");
-        log(`BLAD: ${result.error}`);
-        return;
-      }
-      clearEditorMarkers();
+    if (
+      status === "Ready" ||
+      status === "Completed" ||
+      status === "Error" ||
+      pc.current === 0 ||
+      compiledCodeRef.current !== code
+    ) {
+      if (!prepareCompilation()) return;
+      ensureRunBaseline();
       clearTimer();
-      cancelled.current = false;
-      commands.current = result.commands;
-      variablesRef.current = { ...(result.initialVariables ?? {}) };
-      pc.current = 0;
       replaceTrail([tcpRef.current]);
     }
     cancelled.current = false;
@@ -949,31 +1661,91 @@ export function App() {
     const command = commands.current[pc.current++];
     if (!command) {
       setStatus("Completed");
-      setActiveLine(undefined); updateProgramPointer(undefined); isStepMode.current = false;
+      setActiveLine(undefined);
       updateProgramPointer(undefined);
-      log("Program zakonczony.");
+      isStepMode.current = false;
+      log("Program completed.");
       return;
     }
     execute(command);
   };
 
+  // Resume automatically when awaited signal or WaitUntil condition becomes satisfied
+  useEffect(() => {
+    if (status !== "Waiting for DI" || !awaiting) return;
+
+    const resumeWaiting = (message: string) => {
+      if (maxWaitTimerRef.current) {
+        window.clearTimeout(maxWaitTimerRef.current);
+        maxWaitTimerRef.current = undefined;
+      }
+      if (waitPollTimerRef.current) {
+        window.clearInterval(waitPollTimerRef.current);
+        waitPollTimerRef.current = undefined;
+      }
+      if (awaiting.timeFlagVar) {
+        variablesRef.current[awaiting.timeFlagVar.toLowerCase()] = false;
+      }
+      setAwaiting(undefined);
+      setStatus("Running");
+      log(message);
+      if (isStepMode.current) {
+        setStatus("Paused");
+        isStepMode.current = false;
+      } else {
+        next();
+      }
+    };
+
+    const checkSatisfied = () => {
+      if (awaiting.signal) {
+        const inVal = getSignalValue(inputsRef.current, awaiting.signal);
+        const outVal = getSignalValue(outputsRef.current, awaiting.signal);
+        const currentVal = inVal !== undefined ? inVal : outVal;
+        if (currentVal === awaiting.value) {
+          resumeWaiting(`Signal ${awaiting.signal} = ${awaiting.value ? 1 : 0} received. Resuming.`);
+          return true;
+        }
+        return false;
+      }
+      if (awaiting.expr && evaluateExpression(awaiting.expr, buildEvalContext())) {
+        resumeWaiting(`Condition satisfied (${awaiting.expr}). Resuming.`);
+        return true;
+      }
+      return false;
+    };
+
+    if (checkSatisfied()) return;
+
+    if (awaiting.expr) {
+      waitPollTimerRef.current = window.setInterval(() => {
+        if (checkSatisfied() && waitPollTimerRef.current) {
+          window.clearInterval(waitPollTimerRef.current);
+          waitPollTimerRef.current = undefined;
+        }
+      }, 80);
+      return () => {
+        if (waitPollTimerRef.current) {
+          window.clearInterval(waitPollTimerRef.current);
+          waitPollTimerRef.current = undefined;
+        }
+      };
+    }
+  }, [inputs, outputs, awaiting, status]);
+
   const resetPPToMain = () => {
     clearTimer();
-    cancelled.current = false;
-    const result = compile(code, targetPositionsRef.current);
-    if (!result.error) {
-      commands.current = result.commands;
-      variablesRef.current = { ...(result.initialVariables ?? {}) };
-    }
-    pc.current = 0;
+    cancelled.current = true;
+    if (!prepareCompilation()) return;
     if (commands.current.length > 0) {
       setActiveLine(commands.current[0].line);
       updateProgramPointer(commands.current[0].line);
-      log(`PP ustawiony na poczatek: linia ${commands.current[0].line}.`);
+      log(`PP reset to main: line ${commands.current[0].line}.`);
     } else {
-      setActiveLine(undefined); updateProgramPointer(undefined); isStepMode.current = false;
+      setActiveLine(undefined);
       updateProgramPointer(undefined);
     }
+    isStepMode.current = false;
     setStatus("Ready");
   };
 
@@ -982,27 +1754,23 @@ export function App() {
     const pos = monacoEditorRef.current.getPosition();
     if (!pos) return;
     const line = pos.lineNumber;
-    if (commands.current.length === 0) {
-      const result = compile(code, targetPositionsRef.current);
-      if (!result.error) {
-        commands.current = result.commands;
-        variablesRef.current = { ...(result.initialVariables ?? {}) };
-      }
+    if (commands.current.length === 0 || compiledCodeRef.current !== code) {
+      if (!prepareCompilation()) return;
     }
     const cmdIdx = commands.current.findIndex((c) => c.line >= line);
     if (cmdIdx !== -1) {
       pc.current = cmdIdx;
       setActiveLine(commands.current[cmdIdx].line);
       updateProgramPointer(commands.current[cmdIdx].line);
-      log(`PP przeniesiony do linii ${commands.current[cmdIdx].line}.`);
+      log(`PP moved to line ${commands.current[cmdIdx].line}.`);
     } else {
-      log(`Brak instrukcji od linii ${line}.`);
+      log(`No instruction found at or after line ${line}.`);
     }
   };
 
   const modPos = () => {
     if (!selectedTarget) {
-      log("Wybierz cel w widoku 3D lub na liscie, aby wykonac ModPos.");
+      log("Select a target marker in 3D before running ModPos.");
       return;
     }
     pushSceneSnapshot();
@@ -1013,195 +1781,17 @@ export function App() {
     ];
     targetPositionsRef.current[selectedTarget] = newPos;
     setTargetPositions({ ...targetPositionsRef.current });
-    log(`[ModPos] Nauczono punkt ${selectedTarget}: [${newPos.join(", ")}] mm.`);
+    log(`[ModPos] Updated ${selectedTarget} to [${newPos.join(", ")}] mm.`);
   };
 
+  const visibleTargets = useMemo(
+    () => [...new Set([...targetNamesInCode(code, targetPositions), ...customTargets])],
+    [code, targetPositions, customTargets]
+  );
 
-  // Automatic physics: conveyor transport and proximity sensor detection
-  useEffect(() => {
-    const interval = window.setInterval(() => {
-      // 1. Conveyor transport of resting workpieces
-      const isConvRunning = Boolean(
-        outputsRef.current["doConvRun"] ||
-        outputsRef.current["START_STOP"] ||
-        outputsRef.current["do_TasmaStart"]
-      );
-      const isConvRight = Boolean(
-        outputsRef.current["do_TasmaKierunek"] ||
-        outputsRef.current["LEWO_PRAWO"] ||
-        (outputsRef.current["doConvDir"] && !("do_TasmaKierunek" in outputsRef.current))
-      );
-      if (isConvRunning) {
-        setBlocks((prevBlocks) => {
-          let changed = false;
-          const next = prevBlocks.map((b) => {
-            if (heldBlockIdRef.current === b.id) return b;
-            if (isOverConveyor(b.position[0], b.position[1])) {
-              changed = true;
-              const speedMult = Math.max(0.5, speedOverrideRef.current / 100);
-              const deltaX = (isConvRight ? 1 : -1) * (10.0 * speedMult);
-              let newX = b.position[0] + deltaX;
-              let newZ = b.position[2];
-              if (isConvRight) {
-                if (newX > -60) newX = -60;
-              } else {
-                if (selectedTask?.id === "task-elm08-113" || "di_CzujnikLewy" in inputsRef.current) {
-                  if (newX < -310) newX = -310;
-                } else if (newX < -370) {
-                  newZ = Math.max(conveyorConfig.binZ, newZ - 8);
-                }
-              }
-              return { ...b, position: [newX, b.position[1], newZ] as [number, number, number] };
-            }
-            return b;
-          });
-          if (changed) {
-            blocksRef.current = next;
-            return next;
-          }
-          return prevBlocks;
-        });
-      }
-
-      // 2. Gravity feeder automatic workpiece dropping
-      setBlocks((prevBlocks) => {
-        let changed = false;
-        const feederBlocks = prevBlocks
-          .filter((b) => b.id !== heldBlockIdRef.current && Math.hypot(b.position[0] - 180, b.position[1] - 440) < 40)
-          .sort((a, b) => a.position[2] - b.position[2]);
-
-        if (feederBlocks.length > 0) {
-          const nextBlocks = [...prevBlocks];
-          feederBlocks.forEach((fb, idx) => {
-            const targetZ = 255 + idx * 48;
-            if (fb.position[2] > targetZ + 1) {
-              changed = true;
-              const dropZ = Math.max(targetZ, fb.position[2] - 12);
-              const bIdx = nextBlocks.findIndex((b) => b.id === fb.id);
-              if (bIdx !== -1) {
-                nextBlocks[bIdx] = { ...fb, position: [fb.position[0], fb.position[1], dropZ] };
-              }
-            }
-          });
-          if (changed) {
-            blocksRef.current = nextBlocks;
-            return nextBlocks;
-          }
-        }
-        return prevBlocks;
-      });
-
-      // 3. Sensor proximity detection
-      const curBlocks = blocksRef.current;
-      let b1_b3 = false;
-      let b2_b4 = false;
-      let b5 = false;
-      let magHasPart = false;
-
-      for (const b of curBlocks) {
-        // Infeed optical sensor B1/B3/di_CzujnikPrawy at X = -60 mm (conveyor) OR Capacitive sensor B1 at pallet slot 4 [170, 310] (task 107)
-        if (
-          (Math.abs(b.position[0] - (-60)) < 26 && Math.abs(b.position[1] - 440) < 45 && b.position[2] < 300) ||
-          (Math.hypot(b.position[0] - 170, b.position[1] - 310) < 35 && b.position[2] < 280)
-        ) {
-          b1_b3 = true;
-        }
-        // Discharge / packaging optical sensor B2/B4/di_CzujnikLewy at X = -310 mm
-        if (Math.abs(b.position[0] - (-310)) < 26 && Math.abs(b.position[1] - 440) < 45 && b.position[2] < 300) {
-          b2_b4 = true;
-        }
-        // Inductive sensor B5 [120, 310] - metal detection
-        if (Math.hypot(b.position[0] - 110, b.position[1] - 310) < 60 && b.position[2] < 320) {
-          if (b.material === "metal") b5 = true;
-        }
-        // Gravity magazine presence sensor B_MAG [180, 440]
-        if (b.id !== heldBlockIdRef.current && Math.hypot(b.position[0] - 180, b.position[1] - 440) < 40 && b.position[2] <= 265) {
-          magHasPart = true;
-        }
-      }
-
-      // Check robot TCP over sensor B5 with held workpiece
-      if (Math.hypot(tcpRef.current[0] - 110, tcpRef.current[1] - 310) < 55 && tcpRef.current[2] < 320) {
-        const heldId = heldBlockIdRef.current;
-        const held = curBlocks.find((b) => b.id === heldId);
-        if (held && held.material === "metal") b5 = true;
-      }
-
-      // Auto update active signals
-      setInputs((prev) => {
-        let updated = false;
-        const nextInputs = { ...prev };
-        if ("B1" in nextInputs && nextInputs["B1"] !== b1_b3) { nextInputs["B1"] = b1_b3; updated = true; }
-        if ("B3" in nextInputs && nextInputs["B3"] !== b1_b3) { nextInputs["B3"] = b1_b3; updated = true; }
-        if ("di_CzujnikPrawy" in nextInputs && nextInputs["di_CzujnikPrawy"] !== b1_b3) { nextInputs["di_CzujnikPrawy"] = b1_b3; updated = true; }
-        if ("B_PRAWY" in nextInputs && nextInputs["B_PRAWY"] !== b1_b3) { nextInputs["B_PRAWY"] = b1_b3; updated = true; }
-
-        if ("B2" in nextInputs && nextInputs["B2"] !== b2_b4) { nextInputs["B2"] = b2_b4; updated = true; }
-        if ("B4" in nextInputs && nextInputs["B4"] !== b2_b4) { nextInputs["B4"] = b2_b4; updated = true; }
-        if ("di_CzujnikLewy" in nextInputs && nextInputs["di_CzujnikLewy"] !== b2_b4) { nextInputs["di_CzujnikLewy"] = b2_b4; updated = true; }
-        if ("B_LEWY" in nextInputs && nextInputs["B_LEWY"] !== b2_b4) { nextInputs["B_LEWY"] = b2_b4; updated = true; }
-
-        if ("di_MagazynDetale" in nextInputs && nextInputs["di_MagazynDetale"] !== magHasPart) { nextInputs["di_MagazynDetale"] = magHasPart; updated = true; }
-        if ("B_MAG" in nextInputs && nextInputs["B_MAG"] !== magHasPart) { nextInputs["B_MAG"] = magHasPart; updated = true; }
-
-        if ("B5" in nextInputs && !("di_MagazynDetale" in nextInputs) && nextInputs["B5"] !== b5) { nextInputs["B5"] = b5; updated = true; }
-        else if ("B5" in nextInputs && ("di_MagazynDetale" in nextInputs) && nextInputs["B5"] !== magHasPart) { nextInputs["B5"] = magHasPart; updated = true; }
-
-        if (updated) {
-          inputsRef.current = nextInputs;
-          return nextInputs;
-        }
-        return prev;
-      });
-    }, 60);
-
-    return () => window.clearInterval(interval);
-  }, []);
-
-  const selectExample = (example: typeof examples[number]) => {
-    reset();
-    undoStackRef.current = [];
-    redoStackRef.current = [];
-    updateUndoRedoState();
-    clearEditorMarkers();
-    setSelectedTask(undefined);
-    setSelected(example);
-    setCode(example.code);
-  };
-  const selectTask = (task: Task) => {
-    reset(task);
-    undoStackRef.current = [];
-    redoStackRef.current = [];
-    updateUndoRedoState();
-    clearEditorMarkers();
-    updateProgramPointer(undefined);
-    targetPositionsRef.current = { ...targets };
-    setTargetPositions({ ...targets });
-    setSelectedTask(task);
-    setSelected(undefined as any);
-    setCode(task.starterCode);
-    if (task.tool !== toolRef.current) {
-      changeTool(task.tool);
-    }
-
-    const { inputs: taskInputs, outputs: taskOutputs } = extractSignalsFromCode(task.starterCode, task);
-    setInputs(taskInputs);
-    inputsRef.current = taskInputs;
-    setOutputs(taskOutputs);
-    outputsRef.current = taskOutputs;
-
-    if (task.blocks) {
-      setBlocks(task.blocks);
-      blocksRef.current = task.blocks;
-    }
-    setShowConveyor(task.showConveyor ?? false);
-    setShowGravityFeeder(task.showGravityFeeder ?? false);
-    log(`Wybrano zadanie: ${task.title}. Przeczytaj wskazowki i uzupelnij kod programu.`);
-  };
-  const visibleTargets = [...new Set([...targetNamesInCode(code, targetPositions), ...customTargets])];
   const moveTarget = (name: string, position: [number, number, number]) => {
     if (!isReachable(position)) {
-      log(`${name} nie zostal zmieniony: punkt jest poza zasiegiem robota.`);
+      log(`${name} unchanged: target is outside robot reach.`);
       return false;
     }
     const next = { ...targetPositionsRef.current, [name]: position };
@@ -1209,19 +1799,27 @@ export function App() {
     setTargetPositions(next);
     return true;
   };
+
   const createTarget = () => {
     const name = targetName.trim();
     const position = newTargetPoint;
-    if (!position || !/^[A-Za-z_]\w*$/.test(name)) { log("Nazwa punktu musi zaczynac sie od litery lub _. "); return; }
+    if (!position || !/^[A-Za-z_]\w*$/.test(name)) {
+      log("Point name must start with a letter or underscore and contain only alphanumeric chars.");
+      return;
+    }
     const lowerName = name.toLowerCase();
     if (Object.keys(targetPositionsRef.current).some((k) => k.toLowerCase() === lowerName)) {
-      log(`Punkt o nazwie „${name}” juz istnieje.`);
+      log(`Target "${name}" already exists.`);
       return;
     }
     pushSceneSnapshot();
     const constrained = clampToReach(position);
     const clampedZ = Math.max(10, constrained[2]);
-    const finalPoint: [number, number, number] = [constrained[0], constrained[1], clampedZ];
+    const finalPoint: [number, number, number] = [
+      Math.round(constrained[0]),
+      Math.round(constrained[1]),
+      Math.round(clampedZ),
+    ];
     const nextTargets = { ...targetPositionsRef.current, [name]: finalPoint };
     targetPositionsRef.current = nextTargets;
     customTargetsRef.current = [...customTargetsRef.current, name];
@@ -1230,8 +1828,9 @@ export function App() {
     setSelectedTarget(name);
     setNewTargetPoint(undefined);
     setTargetName("");
-    log(`Dodano punkt ${name} = [${finalPoint.map((value) => Math.round(value)).join(", ")}] mm.`);
+    log(`Added target ${name} = [${finalPoint.join(", ")}] mm.`);
   };
+
   const removeTarget = (name: string) => {
     if (!targetPositionsRef.current[name]) {
       setContextMenu(undefined);
@@ -1245,39 +1844,72 @@ export function App() {
     setCustomTargets(customTargetsRef.current);
     if (selectedTarget === name) setSelectedTarget(undefined);
     setContextMenu(undefined);
-    log(`Usunieto punkt ${name}.`);
+    log(`Removed target ${name}.`);
   };
+
   const openNewTargetDialog = () => {
     setTargetName("");
     setNewTargetPoint(tcpRef.current);
   };
-  const projectSnapshot = (): StudentProject => ({
-    version: 2,
-    name: projectName.trim() || "Moj program",
-    code,
-    targets: targetPositionsRef.current,
-    customTargets: customTargetsRef.current,
-    savedAt: new Date().toISOString(),
-    tool: toolRef.current,
-    showTable: showTableRef.current,
-    tablePosition: tablePositionRef.current,
-    blocks: blocksRef.current,
-    tcp: tcpRef.current,
-    tcpPitch: tcpPitchRef.current,
-  });
+
+  const projectSnapshot = (): StudentProject => {
+    const name = projectName.trim() || "My Project";
+    const id = activeProjectId || `${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${Date.now()}`;
+    return {
+      id,
+      version: 2,
+      name,
+      code,
+      targets: targetPositionsRef.current,
+      customTargets: customTargetsRef.current,
+      savedAt: new Date().toISOString(),
+      tool: toolRef.current,
+      showTable: showTableRef.current,
+      tablePosition: tablePositionRef.current,
+      station: { ...stationRef.current },
+      blocks: blocksRef.current,
+      sensors: sensorsRef.current,
+      tcp: tcpRef.current,
+      tcpPitch: tcpPitchRef.current,
+    };
+  };
+
+  const persistProjects = (list: StudentProject[]) => {
+    localStorage.setItem(projectsKey, JSON.stringify(list));
+    setSavedProjects(list);
+  };
+
   const saveProject = () => {
     const project = projectSnapshot();
-    const next = [project, ...savedProjects.filter((item) => item.name !== project.name)];
-    localStorage.setItem(projectsKey, JSON.stringify(next));
-    setSavedProjects(next);
-    log(`Zapisano projekt: ${project.name}.`);
+    setActiveProjectId(project.id ?? null);
+    const next = [
+      project,
+      ...savedProjects.filter((item) => item.id !== project.id && item.name !== project.name),
+    ];
+    persistProjects(next);
+    runBaselineRef.current = {
+      scene: captureSceneSnapshot(),
+      outputs: { ...outputsRef.current },
+    };
+    log(`Saved project: ${project.name}.`);
   };
+
+  const deleteProject = (project: StudentProject) => {
+    const next = savedProjects.filter((item) => item.id !== project.id);
+    persistProjects(next);
+    if (activeProjectId === project.id) {
+      setActiveProjectId(null);
+    }
+    log(`Deleted project: ${project.name}.`);
+  };
+
   const loadProject = (project: StudentProject) => {
-    reset();
+    runBaselineRef.current = null;
+    reset(project.code);
     const importedTargets = { ...targets, ...project.targets };
     targetPositionsRef.current = importedTargets;
     customTargetsRef.current = project.customTargets ?? [];
-    setSelectedTask(undefined);
+    setActiveProjectId(project.id ?? null);
     setProjectName(project.name);
     setCode(project.code);
     setTargetPositions(importedTargets);
@@ -1287,18 +1919,43 @@ export function App() {
       toolRef.current = project.tool;
       setTool(project.tool);
     }
-    if (project.showTable !== undefined) {
-      showTableRef.current = project.showTable;
-      setShowTable(project.showTable);
-    }
+    showTableRef.current = true;
+    setShowTable(true);
     if (project.tablePosition) {
       tablePositionRef.current = project.tablePosition;
       setTablePosition(project.tablePosition);
     }
+    const loadedStation = project.station
+      ? { ...defaultStationConfig, ...project.station }
+      : { ...defaultStationConfig };
+    stationRef.current = loadedStation;
+    setStation(loadedStation);
+    const syncedOutputs: SignalMap = {
+      ...outputsRef.current,
+      doConveyorRun: loadedStation.conveyorRunning,
+      doConveyorRev: loadedStation.conveyorDirection === -1,
+    };
+    outputsRef.current = syncedOutputs;
+    setOutputs(syncedOutputs);
     if (project.blocks && Array.isArray(project.blocks)) {
       blocksRef.current = project.blocks;
       setBlocks(project.blocks);
     }
+    const loadedSensors = Array.isArray(project.sensors)
+      ? project.sensors.map((s) => ({
+          ...s,
+          position: [...s.position] as [number, number, number],
+        }))
+      : [];
+    sensorsRef.current = loadedSensors;
+    setSensors(loadedSensors);
+    setSelectedSensorId(null);
+    const codeBaseInputs = extractSignalsFromCode(project.code).inputs;
+    for (const s of loadedSensors) {
+      codeBaseInputs[s.signalName] = evaluateSensor(s, blocksRef.current);
+    }
+    inputsRef.current = codeBaseInputs;
+    setInputs(codeBaseInputs);
     if (project.tcp) {
       tcpRef.current = project.tcp;
       setTcp(project.tcp);
@@ -1310,15 +1967,25 @@ export function App() {
     undoStackRef.current = [];
     redoStackRef.current = [];
     updateUndoRedoState();
+    runBaselineRef.current = {
+      scene: captureSceneSnapshot(),
+      outputs: { ...syncedOutputs },
+    };
     clearEditorMarkers();
-    log(`Wczytano projekt: ${project.name}.`);
+    if (isMobile) setMobilePane("editor");
+    log(`Loaded project: ${project.name}.`);
   };
+
   const newProject = () => {
-    reset();
+    runBaselineRef.current = null;
+    sensorsRef.current = [];
+    setSensors([]);
+    setSelectedSensorId(null);
+    reset(blankProjectCode);
     targetPositionsRef.current = { ...targets };
     customTargetsRef.current = [];
-    setSelectedTask(undefined);
-    setProjectName("Moj program");
+    setActiveProjectId(null);
+    setProjectName("My Project");
     setCode(blankProjectCode);
     setTargetPositions({ ...targets });
     setCustomTargets([]);
@@ -1328,9 +1995,14 @@ export function App() {
     setShowTable(true);
     tablePositionRef.current = defaultTablePosition;
     setTablePosition(defaultTablePosition);
-    const defaultBlocks: BlockItem[] = [{ id: "block-1", position: initialBlock }];
+    stationRef.current = { ...defaultStationConfig };
+    setStation({ ...defaultStationConfig });
+    const defaultBlocks: BlockItem[] = [{ id: "block-1", position: initialBlock, material: "plastic" }];
     blocksRef.current = defaultBlocks;
     setBlocks(defaultBlocks);
+    sensorsRef.current = [];
+    setSensors([]);
+    setSelectedSensorId(null);
     tcpRef.current = initialPose;
     setTcp(initialPose);
     tcpPitchRef.current = -90;
@@ -1339,17 +2011,23 @@ export function App() {
     redoStackRef.current = [];
     updateUndoRedoState();
     clearEditorMarkers();
-    log("Utworzono nowy projekt ucznia.");
+    if (isMobile) setMobilePane("editor");
+    log("Created new project.");
   };
+
   const exportProject = () => {
-    const file = new Blob([JSON.stringify(projectSnapshot(), null, 2)], { type: "application/json" });
+    const file = new Blob([JSON.stringify(projectSnapshot(), null, 2)], {
+      type: "application/json",
+    });
     const url = URL.createObjectURL(file);
     const anchor = document.createElement("a");
     anchor.href = url;
     anchor.download = `${(projectName.trim() || "rapid-project").replace(/[^a-z0-9_-]/gi, "-")}.rapid-sim.json`;
     anchor.click();
     URL.revokeObjectURL(url);
+    log(`Exported project: ${projectName.trim() || "My Project"}.`);
   };
+
   const importProject = async (file?: File) => {
     if (!file) return;
     try {
@@ -1361,17 +2039,25 @@ export function App() {
         !project.targets ||
         !Array.isArray(project.customTargets)
       ) {
-        throw new Error("Nieprawidlowy plik projektu.");
+        throw new Error("Invalid project JSON file.");
       }
-      loadProject(project);
-    } catch (error) { log(`BLAD importu: ${error instanceof Error ? error.message : "nieznany plik"}`); }
+      loadProject({
+        ...project,
+        id: project.id || `${project.name}-${Date.now()}`,
+      });
+    } catch (error) {
+      log(`ERROR importing project: ${error instanceof Error ? error.message : "unknown file"}`);
+    }
   };
+
   const clearSelection = () => {
     setSelectedTarget(undefined);
     setTcpEditing(false);
     setSelectedBlockId(null);
+    setSelectedSensorId(null);
     setTableEditing(false);
   };
+
   const moveTcp = (position: [number, number, number]) => {
     clearTimer();
     cancelled.current = true;
@@ -1382,6 +2068,7 @@ export function App() {
     setStatus("Ready");
     replaceTrail([]);
   };
+
   const changeTool = (nextTool: ToolKind) => {
     if (nextTool === toolRef.current) return;
     pushSceneSnapshot();
@@ -1389,55 +2076,241 @@ export function App() {
     clearAllDropTimers();
     cancelled.current = true;
     toolRef.current = nextTool;
-    heldBlockIdRef.current = null;
+    if (heldBlockIdRef.current) {
+      const droppedId = heldBlockIdRef.current;
+      heldBlockIdRef.current = null;
+      setHeldBlockId(null);
+      dropBlock(droppedId);
+    }
     setTool(nextTool);
     setSelectedBlockId(null);
     setTableEditing(false);
-    setHeldBlockId(null);
-    setOutputs((values) => ({ ...values, doGripper: false }));
+    setOutputs((values) => {
+      const updated = { ...values, doGripper: false };
+      outputsRef.current = updated;
+      return updated;
+    });
     setStatus("Ready");
     replaceTrail([]);
-    log(`Wybrano narzedzie: ${nextTool === "pen" ? "tPen" : "tGripper"}.`);
+    log(`Active tool switched to ${nextTool === "pen" ? "tPen" : "tGripper"}.`);
   };
+
   const editorMount: OnMount = (editor, monaco) => {
     monacoEditorRef.current = editor;
     monacoRef.current = monaco;
     monaco.languages.register({ id: "rapid" });
     monaco.languages.setMonarchTokensProvider("rapid", {
-      keywords: ["MODULE", "ENDMODULE", "PROC", "ENDPROC", "VAR", "PERS", "CONST", "IF", "THEN", "ELSE", "ENDIF", "WHILE", "DO", "ENDWHILE", "FOR", "FROM", "TO", "ENDFOR", "num", "dnum", "bool", "string", "pos", "orient", "robtarget", "TRUE", "FALSE", "DIV", "MOD", "AND", "OR", "XOR", "NOT"],
-      instructions: ["MoveJ", "MoveL", "MoveC", "Set", "Reset", "SetDO", "ResetDO", "WaitDI", "WaitDO", "WaitTime", "TPWrite", "TPErase", "Incr", "Decr", "Clear", "Add", "Stop"],
+      keywords: [
+        "MODULE",
+        "ENDMODULE",
+        "PROC",
+        "ENDPROC",
+        "FUNC",
+        "ENDFUNC",
+        "RETURN",
+        "EXIT",
+        "CALL",
+        "GOTO",
+        "VAR",
+        "PERS",
+        "CONST",
+        "TASK",
+        "INOUT",
+        "IF",
+        "THEN",
+        "ELSEIF",
+        "ELSE",
+        "ENDIF",
+        "TEST",
+        "CASE",
+        "DEFAULT",
+        "ENDTEST",
+        "WHILE",
+        "DO",
+        "ENDWHILE",
+        "FOR",
+        "FROM",
+        "TO",
+        "STEP",
+        "ENDFOR",
+        "num",
+        "dnum",
+        "bool",
+        "string",
+        "pos",
+        "orient",
+        "robtarget",
+        "jointtarget",
+        "speeddata",
+        "zonedata",
+        "tooldata",
+        "wobjdata",
+        "TRUE",
+        "FALSE",
+        "DIV",
+        "MOD",
+        "AND",
+        "OR",
+        "XOR",
+        "NOT",
+      ],
+      instructions: [
+        "MoveJ",
+        "MoveL",
+        "MoveC",
+        "MoveAbsJ",
+        "Set",
+        "Reset",
+        "SetDO",
+        "ResetDO",
+        "InvertDO",
+        "PulseDO",
+        "WaitDI",
+        "WaitDO",
+        "WaitUntil",
+        "WaitTime",
+        "TPWrite",
+        "TPErase",
+        "Incr",
+        "Decr",
+        "Clear",
+        "Add",
+        "Stop",
+        "Offs",
+        "RelTool",
+        "CRobT",
+        "DInput",
+        "DOutput",
+        "Abs",
+        "Sqrt",
+        "Pow",
+        "Exp",
+        "Round",
+        "Trunc",
+        "Sin",
+        "Cos",
+        "Tan",
+        "ASin",
+        "ACos",
+        "ATan",
+        "ATan2",
+        "Max",
+        "Min",
+        "StrLen",
+        "NumToStr",
+      ],
       tokenizer: {
         root: [
           [/!.*/, "comment"],
           [/".*?"/, "string"],
           [/\\[a-zA-Z_]\w*/, "tag"],
-          [/[a-zA-Z_][\w]*/, { cases: { "@keywords": "keyword", "@instructions": "type", "@default": "identifier" } }],
+          [
+            /[a-zA-Z_][\w]*/,
+            { cases: { "@keywords": "keyword", "@instructions": "type", "@default": "identifier" } },
+          ],
           [/\d+(?:\.\d+)?/, "number"],
         ],
       },
     });
     monaco.editor.setModelLanguage(editor.getModel()!, "rapid");
   };
+
   useEffect(() => {
     showTableRef.current = showTable;
   }, [showTable]);
+
   useEffect(() => {
     tablePositionRef.current = tablePosition;
   }, [tablePosition]);
+
+  useEffect(() => {
+    stationRef.current = station;
+  }, [station]);
+
+  useEffect(() => {
+    if (sensors.length === 0) return;
+    setInputs((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      for (const s of sensors) {
+        const active = evaluateSensor(s, blocks);
+        if (next[s.signalName] !== active) {
+          next[s.signalName] = active;
+          changed = true;
+        }
+      }
+      if (!changed) return prev;
+      inputsRef.current = next;
+      return next;
+    });
+  }, [blocks, sensors]);
+
+  useEffect(() => {
+    if (!showTable || !station.conveyorEnabled || !station.conveyorRunning) return;
+    let rafId = 0;
+    let lastTime = performance.now();
+    const { beltMinLocalX, beltMaxLocalX, speedMmPerSec } = stationLayout.conveyor;
+
+    const stepBelt = (now: number) => {
+      const dt = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+      const [tableX, tableY] = tablePositionRef.current;
+      const minX = tableX + beltMinLocalX;
+      const maxX = tableX + beltMaxLocalX;
+      const dir = stationRef.current.conveyorDirection;
+      let changed = false;
+
+      const updated = blocksRef.current.map((block) => {
+        if (block.id === heldBlockIdRef.current) return block;
+        const [bx, by, bz] = block.position;
+        if (!isOverConveyor(bx, by, [tableX, tableY])) return block;
+        const expectedZ = getFloorZ(
+          bx,
+          by,
+          true,
+          [tableX, tableY],
+          blocksRef.current,
+          block.id,
+          stationRef.current
+        );
+        if (bz > expectedZ + 6) return block;
+        const nx = Math.max(minX, Math.min(maxX, bx + dir * speedMmPerSec * dt));
+        if (Math.abs(nx - bx) < 1e-4) return block;
+        changed = true;
+        const nz = getFloorZ(
+          nx,
+          by,
+          true,
+          [tableX, tableY],
+          blocksRef.current,
+          block.id,
+          stationRef.current
+        );
+        return { ...block, position: [nx, by, nz] as [number, number, number] };
+      });
+
+      if (changed) {
+        blocksRef.current = updated;
+        setBlocks(updated);
+      }
+      rafId = window.requestAnimationFrame(stepBelt);
+    };
+
+    rafId = window.requestAnimationFrame(stepBelt);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [showTable, station.conveyorEnabled, station.conveyorRunning, station.conveyorDirection]);
+
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       const isMetaOrCtrl = event.metaKey || event.ctrlKey;
       if (!isMetaOrCtrl) return;
-
       const activeEl = document.activeElement;
       const isInput =
         activeEl instanceof HTMLInputElement ||
         activeEl instanceof HTMLTextAreaElement ||
         activeEl?.getAttribute("contenteditable") === "true";
 
-      if (monacoEditorRef.current?.hasTextFocus() || isInput) {
-        return;
-      }
+      if (monacoEditorRef.current?.hasTextFocus() || isInput) return;
 
       if (event.key.toLowerCase() === "z" && !event.shiftKey) {
         event.preventDefault();
@@ -1453,20 +2326,42 @@ export function App() {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
+  }, [undo, redo]);
+
+  // Automatic Monaco layout on container resize
   useEffect(() => {
-    const handleLayout = () => {
-      const panel = editorPanelRef.current;
-      if (!panel || !monacoEditorRef.current) return;
-      monacoEditorRef.current.layout({ width: panel.clientWidth, height: Math.max(0, panel.clientHeight - 38) });
+    const panel = editorPanelRef.current;
+    if (!panel) return;
+    const layoutEditor = () => {
+      if (!monacoEditorRef.current || !panel) return;
+      monacoEditorRef.current.layout({
+        width: panel.clientWidth,
+        height: Math.max(0, panel.clientHeight - 38),
+      });
     };
-    const frame = window.requestAnimationFrame(handleLayout);
-    window.addEventListener("resize", handleLayout);
-    return () => {
-      window.cancelAnimationFrame(frame);
-      window.removeEventListener("resize", handleLayout);
+    const observer = new ResizeObserver(() => {
+      window.requestAnimationFrame(layoutEditor);
+    });
+    observer.observe(panel);
+    window.requestAnimationFrame(layoutEditor);
+    return () => observer.disconnect();
+  }, [simulationWidth, projectsOpen, sidebarWidth, bottomHeight, consoleOpen, isMobile, mobilePane]);
+
+  useEffect(() => {
+    const el = signalsPanelRef.current;
+    if (!el) return;
+    const updateWidth = () => {
+      const nextWidth = Math.round(el.clientWidth);
+      if (nextWidth > 0) {
+        setSignalsPanelWidth((prev) => (prev === nextWidth ? prev : nextWidth));
+      }
     };
-  }, [simulationWidth, lessonsOpen, sidebarWidth, bottomHeight]);
+    const observer = new ResizeObserver(updateWidth);
+    observer.observe(el);
+    updateWidth();
+    return () => observer.disconnect();
+  }, [consoleOpen, isMobile, bottomTab, signalsWidth, viewportWidth]);
+
   useEffect(() => {
     if (!contextMenu) return;
     const handlePointerDown = (event: PointerEvent) => {
@@ -1475,9 +2370,7 @@ export function App() {
       setContextMenu(undefined);
     };
     const handleEscape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setContextMenu(undefined);
-      }
+      if (event.key === "Escape") setContextMenu(undefined);
     };
     window.addEventListener("pointerdown", handlePointerDown);
     window.addEventListener("keydown", handleEscape);
@@ -1486,15 +2379,23 @@ export function App() {
       window.removeEventListener("keydown", handleEscape);
     };
   }, [contextMenu]);
-  useEffect(() => () => { clearTimer(); clearAllDropTimers(); }, []);
+
+  useEffect(
+    () => () => {
+      clearTimer();
+      clearPulseTimers();
+      clearAllDropTimers();
+    },
+    []
+  );
 
   const startSidebarResize = (event: React.PointerEvent<HTMLDivElement>) => {
     event.preventDefault();
     const startX = event.clientX;
     const startWidth = sidebarWidth;
     const onMove = (moveEvent: PointerEvent) => {
-      const maxSidebarWidth = Math.max(180, window.innerWidth - simulationWidth - 300 - 12);
-      setSidebarWidth(Math.min(maxSidebarWidth, Math.max(180, startWidth + (moveEvent.clientX - startX))));
+      const maxSidebarWidth = Math.max(200, window.innerWidth - simulationWidth - 300 - 12);
+      setSidebarWidth(Math.min(maxSidebarWidth, Math.max(200, startWidth + (moveEvent.clientX - startX))));
     };
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
@@ -1503,12 +2404,13 @@ export function App() {
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
   };
+
   const startResize = (event: React.PointerEvent<HTMLDivElement>) => {
     event.preventDefault();
     const startX = event.clientX;
     const startWidth = simulationWidth;
     const onMove = (moveEvent: PointerEvent) => {
-      const currentSidebar = lessonsOpen ? sidebarWidth : 38;
+      const currentSidebar = projectsOpen ? sidebarWidth : 38;
       const maxWidth = Math.max(300, window.innerWidth - currentSidebar - 300 - 12);
       setSimulationWidth(Math.min(maxWidth, Math.max(300, startWidth - (moveEvent.clientX - startX))));
     };
@@ -1519,13 +2421,14 @@ export function App() {
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
   };
+
   const startBottomResize = (event: React.PointerEvent<HTMLDivElement>) => {
     event.preventDefault();
     const startY = event.clientY;
     const startHeight = bottomHeight;
     const onMove = (moveEvent: PointerEvent) => {
-      const maxHeight = Math.max(180, window.innerHeight - 52 - 6 - 260);
-      setBottomHeight(Math.min(maxHeight, Math.max(180, startHeight - (moveEvent.clientY - startY))));
+      const maxHeight = Math.max(150, window.innerHeight - 52 - 6 - 240);
+      setBottomHeight(Math.min(maxHeight, Math.max(150, startHeight - (moveEvent.clientY - startY))));
     };
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
@@ -1535,39 +2438,88 @@ export function App() {
     window.addEventListener("pointerup", onUp);
   };
 
-  return <main style={{ gridTemplateRows: viewMode === "quiz" ? "52px 1fr" : `52px minmax(0, 1fr) 6px ${bottomHeight}px` }}>
-    <header>
-      <div className="brand">
-        <span className="brand-dot">R</span>
-        <strong>RAPID Sim</strong>
-        <span className="robot-label">ABB IRB 1090 <i>·</i> OmniCore / FlexPendant</span>
-        <div className="brand-nav-group">
-          <button
-            type="button"
-            className={`brand-nav-btn ${viewMode === "simulator" ? "active" : ""}`}
-            onClick={() => setViewMode("simulator")}
-            title="Przejdź do Symulatora robota ABB"
-          >
-            🤖 Symulator
-          </button>
-          <button
-            type="button"
-            className={`brand-nav-btn quiz-btn ${viewMode === "quiz" ? "active" : ""}`}
-            onClick={() => setViewMode("quiz")}
-            title="Baza pytań testowych do egzaminu CKE ELM.08"
-          >
-            🎓 QUIZ ELM.08
-          </button>
+  const startSignalsResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = signalsWidth;
+    const containerWidth = bottomContentRef.current?.clientWidth || window.innerWidth;
+    const onMove = (moveEvent: PointerEvent) => {
+      const maxSignalsWidth = Math.max(220, containerWidth - 220 - 6);
+      setSignalsWidth(
+        Math.min(maxSignalsWidth, Math.max(220, startWidth - (moveEvent.clientX - startX)))
+      );
+    };
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+  };
+
+  const getSignalColumns = (width: number) => {
+    if (width >= 1000) return 6;
+    if (width >= 820) return 5;
+    if (width >= 640) return 4;
+    if (width >= 470) return 3;
+    if (width >= 310) return 2;
+    return 1;
+  };
+  const signalColumns = getSignalColumns(signalsPanelWidth);
+
+  const filteredProjects = useMemo(() => {
+    const query = projectSearch.trim().toLowerCase();
+    if (!query) return savedProjects;
+    return savedProjects.filter((p) => p.name.toLowerCase().includes(query));
+  }, [savedProjects, projectSearch]);
+
+  const mainStyle = isMobile
+    ? { gridTemplateRows: `auto auto minmax(0, 1fr) ${consoleOpen ? "240px" : "36px"}` }
+    : consoleOpen
+    ? { gridTemplateRows: `auto minmax(0, 1fr) 6px ${bottomHeight}px` }
+    : { gridTemplateRows: `auto minmax(0, 1fr) 36px` };
+
+  const workspaceStyle = isMobile
+    ? { gridTemplateColumns: "1fr" }
+    : isTablet
+    ? {
+        gridTemplateColumns: `${
+          projectsOpen ? "210px 6px" : "38px"
+        } minmax(0, 1fr) 6px minmax(0, 1fr)`,
+      }
+    : {
+        gridTemplateColumns: `${
+          projectsOpen ? `${sidebarWidth}px 6px` : "38px"
+        } minmax(300px, 1fr) 6px ${simulationWidth}px`,
+      };
+
+  const triggerCameraPreset = (view: CameraViewPreset) => {
+    setCameraCommand((prev) => ({ view, seq: (prev?.seq ?? 0) + 1 }));
+  };
+
+  return (
+    <main style={mainStyle} className={isMobile ? "is-mobile" : isTablet ? "is-tablet" : "is-desktop"}>
+      <header>
+        <div className="brand">
+          <span className="brand-dot">R</span>
+          <strong>RAPID Sim</strong>
+          <span className="robot-label">
+            ABB IRB 1090 <i>·</i> 6-Axis Workspace
+          </span>
         </div>
-      </div>
-      {viewMode === "simulator" ? (
+
         <div className="controls">
-          <div className="history-controls" aria-label="Historia zmian">
-            <button onClick={undo} disabled={!canUndo} title="Cofnij (Cmd+Z / Ctrl+Z)">↺ Undo</button>
-            <button onClick={redo} disabled={!canRedo} title="Ponow (Cmd+Shift+Z / Ctrl+Y)">↻ Redo</button>
+          <div className="history-controls" aria-label="Scene history">
+            <button onClick={undo} disabled={!canUndo} title="Undo scene change (Cmd+Z / Ctrl+Z)">
+              ↺ Undo
+            </button>
+            <button onClick={redo} disabled={!canRedo} title="Redo scene change (Cmd+Shift+Z / Ctrl+Y)">
+              ↻ Redo
+            </button>
           </div>
-          <div className="speed-override-control" title="ABB Speed Override (Ograniczenie prędkości)">
-            <span>Prędkość:</span>
+
+          <div className="speed-override-control" title="Speed Override">
+            <span>Speed</span>
             <input
               type="range"
               min={10}
@@ -1575,661 +2527,1040 @@ export function App() {
               step={10}
               value={speedOverride}
               onChange={(e) => setSpeedOverride(Number(e.target.value))}
+              aria-label="Speed Override"
             />
             <b>{speedOverride}%</b>
             <div className="speed-quick-buttons">
-              <button className={speedOverride === 20 ? "active" : ""} onClick={() => setSpeedOverride(20)}>20%</button>
-              <button className={speedOverride === 50 ? "active" : ""} onClick={() => setSpeedOverride(50)}>50%</button>
-              <button className={speedOverride === 100 ? "active" : ""} onClick={() => setSpeedOverride(100)}>100%</button>
-              <button className={speedOverride === 200 ? "active" : ""} onClick={() => setSpeedOverride(200)}>200% (2x)</button>
-            </div>
-          </div>
-          <div className="tool-switch" aria-label="Wybierz narzędzie">
-            <button className={tool === "pen" ? "active" : ""} onClick={() => changeTool("pen")}>Pen</button>
-            <button className={tool === "gripper" ? "active" : ""} onClick={() => changeTool("gripper")}>Gripper</button>
-          </div>
-          <Status status={status} />
-          <button className="primary" onClick={run} title="Uruchom program">Run</button>
-          <button onClick={step} title="Krok po kroku">Krok</button>
-          <button onClick={stop} title="Wstrzymaj wykonanie">Pause</button>
-          <button onClick={() => reset()} title="Resetuj stan symulatora">Reset</button>
-        </div>
-      ) : (
-        <div className="controls">
-          <button className="primary" onClick={() => setViewMode("simulator")} title="Powrót do wirtualnego stanowiska 3D">
-            🤖 Wróć do Symulatora
-          </button>
-        </div>
-      )}
-    </header>
-    {viewMode === "quiz" ? (
-      <QuizView onBackToSimulator={() => setViewMode("simulator")} />
-    ) : (
-      <>
-    <section className="workspace" style={{ gridTemplateColumns: `${lessonsOpen ? `${sidebarWidth}px 6px` : "38px 0px"} minmax(300px, 1fr) 6px ${simulationWidth}px` }}>
-      <aside className={`lessons ${lessonsOpen ? "" : "collapsed"}`}>
-        <button className="lesson-collapse" onClick={() => setLessonsOpen((open) => !open)} aria-label={lessonsOpen ? "Zwin panel" : "Rozwin panel"}>{lessonsOpen ? "‹" : "›"}</button>
-        {lessonsOpen && <>
-          <div className="project-actions">
-            <input value={projectName} onChange={(event) => setProjectName(event.target.value)} aria-label="Nazwa projektu" />
-            <div><button onClick={newProject}>New</button><button onClick={saveProject}>Save</button></div>
-            <div><button onClick={exportProject}>Export</button><button onClick={() => importInputRef.current?.click()}>Import</button></div>
-            <input ref={importInputRef} className="file-input" type="file" accept="application/json" onChange={(event) => { void importProject(event.target.files?.[0]); event.currentTarget.value = ""; }} />
-          </div>
-
-          <div className="sidebar-tabs" role="tablist">
-            <button
-              className={`sidebar-tab ${sidebarTab === "lessons" ? "active" : ""}`}
-              onClick={() => setSidebarTab("lessons")}
-              role="tab"
-              aria-selected={sidebarTab === "lessons"}
-            >
-              Lekcje <span>{examples.length}</span>
-            </button>
-            <button
-              className={`sidebar-tab ${sidebarTab === "tasks" ? "active" : ""}`}
-              onClick={() => setSidebarTab("tasks")}
-              role="tab"
-              aria-selected={sidebarTab === "tasks"}
-            >
-              Zadania <span>{tasks.length}</span>
-            </button>
-          </div>
-
-          {sidebarTab === "lessons" && <>
-            <div className="panel-title">LEKCJE RAPID <span>{examples.length}</span></div>
-            {examples.map((example) => (
-              <div
-                className={`lesson ${!selectedTask && selected?.id === example.id ? "selected" : ""}`}
-                key={example.id}
-                onClick={() => selectExample(example)}
-                style={{ cursor: "pointer" }}
-              >
-                <small>{example.topic}</small>
-                <b>{example.title}</b>
-                <div className="task-actions-row">
-                  <button
-                    type="button"
-                    className="task-view-content-btn lecture-btn"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setViewingLecture(example);
-                    }}
-                    title="Otwórz wykład i teorię do tej lekcji"
-                  >
-                    📖 Wykład
-                  </button>
-                </div>
-              </div>
-            ))}
-
-            {!selectedTask && selected && (
-              <div className="task-info-card">
-                <div className="task-info-head">
-                  <b>{selected.title}</b>
-                  <span className="task-badge podstawowe">{selected.topic}</span>
-                </div>
-                <p className="task-info-desc">{selected.summary}</p>
+              {[25, 50, 100, 200].map((val) => (
                 <button
-                  type="button"
-                  className="task-card-content-btn lecture-card-btn"
-                  onClick={() => setViewingLecture(selected)}
-                  title="Obejrzyj pełny wykład i zasady działania instrukcji"
+                  key={val}
+                  className={speedOverride === val ? "active" : ""}
+                  onClick={() => setSpeedOverride(val)}
                 >
-                  📖 Otwórz wykład teoretyczny
-                </button>
-              </div>
-            )}
-
-            {savedProjects.length > 0 && <>
-              <div className="panel-title saved-title">ZAPISANE</div>
-              {savedProjects.map((project) => (
-                <button className="lesson saved-project" key={project.name} onClick={() => loadProject(project)}>
-                  <small>{new Date(project.savedAt).toLocaleDateString("pl-PL")}</small>
-                  <b>{project.name}</b>
+                  {val}%
                 </button>
               ))}
-            </>}
-          </>}
-
-          {sidebarTab === "tasks" && <>
-            <div className="panel-title">ZADANIA TRENINGOWE <span>{tasks.filter((t) => t.category === "podstawowe").length}</span></div>
-            {tasks.filter((t) => t.category === "podstawowe").map((task) => (
-              <div
-                className={`lesson task-item ${selectedTask?.id === task.id ? "selected" : ""}`}
-                key={task.id}
-                onClick={() => selectTask(task)}
-              >
-                <div className="task-header-row">
-                  <span className="task-tag basic">Trening</span>
-                  <small>{task.topic}</small>
-                </div>
-                <b>{task.title}</b>
-                <div className="task-actions-row">
-                  <button
-                    type="button"
-                    className="task-view-content-btn"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setViewingTask(task);
-                    }}
-                    title="Obejrzyj pełną treść zadania"
-                  >
-                    📋 Treść zadania
-                  </button>
-                </div>
-              </div>
-            ))}
-
-            <div className="panel-title exam-title">EGZAMIN ELM.08 <span>{tasks.filter((t) => t.category === "elm08").length}</span></div>
-            {tasks.filter((t) => t.category === "elm08").map((task) => (
-              <div
-                className={`lesson task-item elm08 ${selectedTask?.id === task.id ? "selected" : ""}`}
-                key={task.id}
-                onClick={() => selectTask(task)}
-              >
-                <div className="task-header-row">
-                  <span className="task-tag elm">ELM.08</span>
-                  <small>{task.topic}</small>
-                </div>
-                <b>{task.title}</b>
-                <div className="task-actions-row">
-                  <button
-                    type="button"
-                    className="task-view-content-btn"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      setViewingTask(task);
-                    }}
-                    title="Obejrzyj pełną treść zadania (arkusz CKE)"
-                  >
-                    📋 Treść zadania
-                  </button>
-                </div>
-              </div>
-            ))}
-
-            {selectedTask && (
-              <div className="task-info-card">
-                <div className="task-info-head">
-                  <b>Treść zadania</b>
-                  <span className={`task-badge ${selectedTask.category}`}>{selectedTask.category === "elm08" ? "ELM.08" : "Podstawowe"}</span>
-                </div>
-                <p className="task-info-desc">{selectedTask.summary}</p>
-                <button
-                  type="button"
-                  className="task-card-content-btn"
-                  onClick={() => setViewingTask(selectedTask)}
-                  title="Obejrzyj sformatowaną treść i wytyczne arkusza CKE"
-                >
-                  📋 Otwórz pełną treść zadania
-                </button>
-                <div className="task-tips-box">
-                  <strong>Wskazówki dla ucznia:</strong>
-                  <ul>
-                    {selectedTask.tips.map((tip, idx) => (
-                      <li key={idx}>{tip}</li>
-                    ))}
-                  </ul>
-                </div>
-              </div>
-            )}
-          </>}
-
-          <div className="notice">
-            <b>{sidebarTab === "tasks" ? "Czytaj ze zrozumieniem" : "Symulacja edukacyjna"}</b>
-            <p>{sidebarTab === "tasks" ? "Przeanalizuj treść zadania i wskazówki. Zadanie nie zawiera gotowego rozwiązania." : "Nie uruchamiaj tego kodu na prawdziwym robocie bez walidacji i procedur bezpieczenstwa."}</p>
+            </div>
           </div>
-        </>}
-      </aside>
-      {lessonsOpen && (
-        <div
-          className="sidebar-resize-handle"
-          onPointerDown={startSidebarResize}
-          role="separator"
-          aria-label="Zmien szerokosc panelu bocznego"
-          aria-orientation="vertical"
-        />
-      )}
-      <section className="editor-panel" ref={editorPanelRef}>
-        <div className="panel-head">
-          <div><span className="file-dot" /> MainModule.mod</div>
-          <div className="editor-actions">
-            {selectedTask ? (
-              <button
-                type="button"
-                className="editor-task-btn"
-                onClick={() => setViewingTask(selectedTask)}
-                title="Zobacz pełną treść bieżącego zadania"
-              >
-                📋 Treść zadania
-              </button>
-            ) : selected && (
-              <button
-                type="button"
-                className="editor-task-btn lecture-btn"
-                onClick={() => setViewingLecture(selected)}
-                title="Zobacz wykład i teorię do tej lekcji"
-              >
-                📖 Wykład teoretyczny
-              </button>
-            )}
-            <button onClick={resetPPToMain} title="Ustaw wskaźnik programu (PP) na początek">PP do Main</button>
-            <button onClick={movePPToCursor} title="Ustaw wskaźnik programu (PP) na linię kursora">PP do kursora</button>
-            <span>RAPID</span>
+
+          <div className="tool-switch" aria-label="Select end-effector tool">
+            <button className={tool === "pen" ? "active" : ""} onClick={() => changeTool("pen")}>
+              Pen
+            </button>
+            <button
+              className={tool === "gripper" ? "active" : ""}
+              onClick={() => changeTool("gripper")}
+            >
+              Gripper
+            </button>
           </div>
+
+          <Status status={status} />
+          <button
+            className="primary"
+            onClick={run}
+            title={status === "Paused" ? "Resume program" : "Run program"}
+          >
+            {status === "Paused" ? "Resume" : "Run"}
+          </button>
+          <button onClick={step} title="Execute single step">
+            Step
+          </button>
+          <button
+            onClick={pause}
+            disabled={status !== "Running" && status !== "Waiting for DI"}
+            title="Pause execution"
+          >
+            Pause
+          </button>
+          <button onClick={() => reset()} title="Reset simulation">
+            Reset
+          </button>
         </div>
-        <Editor
-          height="100%"
-          value={code}
-          onChange={handleCodeChange}
-          onMount={editorMount}
-          theme="vs-dark"
-          options={{
-            automaticLayout: true,
-            fontSize: 14,
-            minimap: { enabled: false },
-            lineNumbers: "on",
-            glyphMargin: true,
-            scrollBeyondLastLine: false,
-            padding: { top: 14 },
-            fontFamily: "SFMono-Regular, Consolas, monospace",
-          }}
-        />
-      </section>
-      <div className="resize-handle" onPointerDown={startResize} role="separator" aria-label="Zmien szerokosc widoku symulacji" aria-orientation="vertical" />
-        <section className="sim-panel">
-          <div className="panel-head">
-            <div>3D SIMULATION</div>
-            <div className="sim-head-actions">
-              <div className="tcp-pitch-controls" title="Orientacja narzędzia TCP (kąt w pionie)">
-                <span>TCP:</span>
-                <button
-                  className={tcpPitch === -90 ? "active" : ""}
-                  onClick={() => {
-                    pushSceneSnapshot();
-                    setTcpPitch(-90);
-                    tcpPitchRef.current = -90;
-                    log("Orientacja TCP: Pionowo w dół (-90°).");
-                  }}
-                  title="Skieruj narzędzie pionowo w dół (-90°)"
-                >
-                  ⬇ Pion
-                </button>
-                <button
-                  className={tcpPitch === -45 ? "active" : ""}
-                  onClick={() => {
-                    pushSceneSnapshot();
-                    setTcpPitch(-45);
-                    tcpPitchRef.current = -45;
-                    log("Orientacja TCP: Pochylenie (-45°).");
-                  }}
-                  title="Pochyl narzędzie pod kątem -45°"
-                >
-                  ↘ 45°
-                </button>
-                <button
-                  className={tcpPitch === 0 ? "active" : ""}
-                  onClick={() => {
-                    pushSceneSnapshot();
-                    setTcpPitch(0);
-                    tcpPitchRef.current = 0;
-                    log("Orientacja TCP: Poziomo (0°).");
-                  }}
-                  title="Skieruj narzędzie poziomo (0°)"
-                >
-                  ➡ Poziom
-                </button>
+      </header>
+
+      {isMobile && (
+        <nav className="mobile-pane-tabs" aria-label="Workspace panels">
+          <button
+            className={mobilePane === "projects" ? "active" : ""}
+            onClick={() => setMobilePane("projects")}
+          >
+            Projects ({savedProjects.length})
+          </button>
+          <button
+            className={mobilePane === "editor" ? "active" : ""}
+            onClick={() => setMobilePane("editor")}
+          >
+            Code Editor
+          </button>
+          <button
+            className={mobilePane === "sim" ? "active" : ""}
+            onClick={() => setMobilePane("sim")}
+          >
+            3D Preview
+          </button>
+        </nav>
+      )}
+
+      <section className="workspace" style={workspaceStyle}>
+        {/* Projects Browser Sidebar */}
+        {(!isMobile || mobilePane === "projects") && (
+          <aside className={`projects-sidebar ${projectsOpen || isMobile ? "" : "collapsed"}`}>
+            {!isMobile && (
+              <button
+                className="sidebar-collapse"
+                onClick={() => setProjectsOpen((open) => !open)}
+                aria-label={projectsOpen ? "Collapse projects panel" : "Expand projects panel"}
+                title={projectsOpen ? "Collapse projects panel" : "Expand projects panel"}
+              >
+                {projectsOpen ? "‹" : "›"}
+              </button>
+            )}
+
+            {(projectsOpen || isMobile) && (
+              <>
+                <div className="panel-title">
+                  PROJECTS <span>{savedProjects.length}</span>
+                </div>
+
+                <div className="project-actions">
+                  <input
+                    value={projectName}
+                    onChange={(event) => setProjectName(event.target.value)}
+                    aria-label="Project name"
+                    placeholder="Project name..."
+                  />
+                  <div>
+                    <button onClick={newProject} title="Create blank project">
+                      New
+                    </button>
+                    <button className="save-btn" onClick={saveProject} title="Save to browser">
+                      Save
+                    </button>
+                  </div>
+                  <div>
+                    <button onClick={exportProject} title="Download JSON project file">
+                      Export
+                    </button>
+                    <button
+                      onClick={() => importInputRef.current?.click()}
+                      title="Load JSON project file"
+                    >
+                      Import
+                    </button>
+                  </div>
+                  <input
+                    ref={importInputRef}
+                    className="file-input"
+                    type="file"
+                    accept="application/json"
+                    onChange={(event) => {
+                      void importProject(event.target.files?.[0]);
+                      event.currentTarget.value = "";
+                    }}
+                  />
+                </div>
+
+                {savedProjects.length > 0 && (
+                  <div className="project-search">
+                    <input
+                      value={projectSearch}
+                      onChange={(e) => setProjectSearch(e.target.value)}
+                      placeholder="Filter saved projects..."
+                      aria-label="Filter saved projects"
+                    />
+                  </div>
+                )}
+
+                <div className="saved-list">
+                  {filteredProjects.length === 0 ? (
+                    <div className="empty-projects">
+                      {savedProjects.length === 0
+                        ? "No saved projects yet. Click Save to store your current code and 3D scene."
+                        : "No matching projects."}
+                    </div>
+                  ) : (
+                    filteredProjects.map((project) => {
+                      const isCurrent = activeProjectId === project.id;
+                      return (
+                        <div
+                          key={project.id || project.name}
+                          className={`saved-project-row ${isCurrent ? "selected" : ""}`}
+                        >
+                          <button
+                            className="saved-project-load"
+                            onClick={() => loadProject(project)}
+                            title={`Load ${project.name}`}
+                          >
+                            <div className="saved-project-meta">
+                              <small>{new Date(project.savedAt).toLocaleDateString()}</small>
+                              <span className="tool-pill">{project.tool ?? "pen"}</span>
+                            </div>
+                            <b>{project.name}</b>
+                          </button>
+                          <button
+                            className="saved-project-delete"
+                            onClick={() => deleteProject(project)}
+                            aria-label={`Delete ${project.name}`}
+                            title="Delete project"
+                          >
+                            ×
+                          </button>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+            )}
+          </aside>
+        )}
+
+        {!isMobile && projectsOpen && (
+          <div
+            className="sidebar-resize-handle"
+            onPointerDown={startSidebarResize}
+            role="separator"
+            aria-label="Resize projects panel"
+            aria-orientation="vertical"
+          />
+        )}
+
+        {/* Monaco RAPID Text Editor */}
+        {(!isMobile || mobilePane === "editor") && (
+          <section className="editor-panel" ref={editorPanelRef}>
+            <div className="panel-head">
+              <div>
+                <span className="file-dot" /> MainModule.mod
               </div>
-              <button
-                className={showTable ? "active" : ""}
-                onClick={() => {
-                  pushSceneSnapshot();
-                  setShowTable((v) => !v);
-                }}
-              >
-                {showTable ? "Table ON" : "Table OFF"}
-              </button>
-              <button
-                className={showConveyor ? "active" : ""}
-                onClick={() => setShowConveyor((v) => !v)}
-                title="Włącz/wyłącz przenośnik taśmowy"
-              >
-                {showConveyor ? "Taśma ON" : "Taśma OFF"}
-              </button>
-              <button
-                className={showGravityFeeder ? "active" : ""}
-                onClick={() => setShowGravityFeeder((v) => !v)}
-                title="Włącz/wyłącz magazyn opadowy detali"
-              >
-                {showGravityFeeder ? "Podajnik ON" : "Podajnik OFF"}
-              </button>
-              <button
-                className={selectedTarget ? "action-btn" : ""}
-                onClick={modPos}
-                title="Zapisz aktualną pozycję TCP do zaznaczonego celu (ModPos)"
-              >
-                ModPos
-              </button>
-              {tool === "gripper" && (
-                <div className="block-stepper" title="Liczba blokow">
+              <div className="editor-actions">
+                <button onClick={resetPPToMain} title="Reset Program Pointer to main()">
+                  PP to Main
+                </button>
+                <button onClick={movePPToCursor} title="Move Program Pointer to cursor line">
+                  PP to Cursor
+                </button>
+                <button
+                  className={docsOpen ? "active" : ""}
+                  onClick={() => setDocsOpen((v) => !v)}
+                  title="ABB RAPID Language Reference"
+                >
+                  Docs
+                </button>
+                <span>RAPID</span>
+              </div>
+            </div>
+            <Editor
+              height="100%"
+              value={code}
+              onChange={handleCodeChange}
+              onMount={editorMount}
+              theme="vs-dark"
+              options={{
+                automaticLayout: true,
+                fontSize: isMobile ? 13 : 14,
+                minimap: { enabled: false },
+                lineNumbers: "on",
+                glyphMargin: true,
+                scrollBeyondLastLine: false,
+                padding: { top: 12 },
+                fontFamily: "SFMono-Regular, Consolas, ui-monospace, monospace",
+              }}
+            />
+          </section>
+        )}
+
+        {!isMobile && (
+          <div
+            className="resize-handle"
+            onPointerDown={startResize}
+            role="separator"
+            aria-label="Resize 3D simulation viewport"
+            aria-orientation="vertical"
+          />
+        )}
+
+        {/* 3D Preview Panel */}
+        {(!isMobile || mobilePane === "sim") && (
+          <section className="sim-panel">
+            <div className="panel-head sim-panel-head">
+              <div className="sim-title">3D SIMULATION</div>
+              <div className="sim-head-actions">
+                <div className="camera-presets" title="Camera presets">
+                  <button onClick={() => triggerCameraPreset("iso")}>Iso</button>
+                  <button onClick={() => triggerCameraPreset("top")}>Top</button>
+                  <button onClick={() => triggerCameraPreset("front")}>Front</button>
+                </div>
+
+                <div className="tcp-pitch-controls" title="Tool pitch orientation">
+                  <span>TCP:</span>
+                  <button
+                    className={tcpPitch === -90 ? "active" : ""}
+                    onClick={() => {
+                      pushSceneSnapshot();
+                      setTcpPitch(-90);
+                      tcpPitchRef.current = -90;
+                      log("TCP pitch: -90° (vertical down).");
+                    }}
+                  >
+                    ⬇ -90°
+                  </button>
+                  <button
+                    className={tcpPitch === -45 ? "active" : ""}
+                    onClick={() => {
+                      pushSceneSnapshot();
+                      setTcpPitch(-45);
+                      tcpPitchRef.current = -45;
+                      log("TCP pitch: -45°.");
+                    }}
+                  >
+                    ↘ -45°
+                  </button>
+                  <button
+                    className={tcpPitch === 0 ? "active" : ""}
+                    onClick={() => {
+                      pushSceneSnapshot();
+                      setTcpPitch(0);
+                      tcpPitchRef.current = 0;
+                      log("TCP pitch: 0° (horizontal).");
+                    }}
+                  >
+                    ➡ 0°
+                  </button>
+                </div>
+
+                <button
+                  className={selectedTarget ? "action-btn" : ""}
+                  onClick={modPos}
+                  title="Teach selected target to current TCP position (ModPos)"
+                >
+                  ModPos
+                </button>
+
+                <div className="block-stepper" title="Workpiece blocks">
                   <span>Blocks:</span>
-                  <button onClick={() => setBlockCount(blocks.length - 1)} disabled={blocks.length <= 1}>
+                  <button
+                    onClick={() => setBlockCount(blocks.length - 1)}
+                    disabled={blocks.length <= 0}
+                    aria-label="Decrease block count"
+                  >
                     −
                   </button>
                   <b>{blocks.length}</b>
-                  <button onClick={() => setBlockCount(blocks.length + 1)} disabled={blocks.length >= 28}>
+                  <button
+                    onClick={() => setBlockCount(blocks.length + 1)}
+                    disabled={blocks.length >= blockConfig.maxBlocks}
+                    aria-label="Increase block count"
+                  >
                     +
                   </button>
                   <button onClick={addBlock}>+ Block</button>
                 </div>
-              )}
-              <button onClick={openNewTargetDialog}>Add point at TCP</button>
-              <span>TCP {tcp.map((value) => Math.round(value)).join(" / ")} mm</span>
+
+                <button onClick={openNewTargetDialog}>Add point at TCP</button>
+                <span className="tcp-readout">
+                  TCP {tcp.map((value) => Math.round(value)).join(" / ")} mm
+                </span>
+              </div>
             </div>
-          </div>
-          <div className="canvas">
-            <RobotScene
-              showConveyor={showConveyor}
-              showGravityFeeder={showGravityFeeder}
-              showSorterBins={Boolean(selectedTask?.showSorterBins ?? (selectedTask?.id === "task-elm08-101" || selected?.id === "conditions"))}
-              showMountingPins={Boolean(selectedTask?.showMountingPins ?? (selectedTask?.id === "task-elm08-107" || selected?.id === "procedures"))}
-              showLinearPallet={Boolean(selectedTask?.id === "task-elm08-113")}
-              showControlDesk={Boolean(selectedTask?.id === "task-elm08-113")}
-              outputs={outputs}
-              onToggleInput={(name) => {
-                setInputs((values) => {
-                  const updated = { ...values, [name]: !values[name] };
-                  inputsRef.current = updated;
-                  return updated;
-                });
-              }}
-              conveyorRunning={Boolean(outputs["doConvRun"] || outputs["START_STOP"] || outputs["do_TasmaStart"])}
-              conveyorDir={Boolean(outputs["doConvDir"] || outputs["LEWO_PRAWO"] || outputs["do_TasmaKierunek"])}
-              sensorsActive={inputs}
-              activeWObj={code.includes("wobj2") ? "wobj2" : "wobj1"}
-              tcp={tcp}
-              tcpPitch={tcpPitch}
-              target={target}
-              trail={trail}
-              targets={targetPositions}
-              visibleTargets={visibleTargets}
-              selectedTarget={selectedTarget}
-              tcpEditing={tcpEditing}
-              onSelectTarget={(name) => {
-                setTcpEditing(false);
-                setSelectedBlockId(null);
-                setTableEditing(false);
-                setSelectedTarget(name);
-              }}
-              onSelectTcp={() => {
-                setSelectedTarget(undefined);
-                setSelectedBlockId(null);
-                setTableEditing(false);
-                setTcpEditing(true);
-              }}
-              onMoveTarget={moveTarget}
-              onMoveTcp={moveTcp}
-              onDragStart={pushSceneSnapshot}
-              tool={tool}
-              gripperClosed={outputs.doGripper}
-              fadeWhileRunning={status !== "Running"}
-              blocks={blocks}
-              heldBlockId={heldBlockId}
-              selectedBlockId={selectedBlockId}
-              onSelectBlock={(id) => {
-                setSelectedTarget(undefined);
-                setTcpEditing(false);
-                setTableEditing(false);
-                setSelectedBlockId(id);
-              }}
-              onMoveBlock={(id, position) => {
-                clearBlockDropTimer(id);
-                updateBlockPosition(id, position);
-              }}
-              onBlockContextMenu={(screenPosition, id) => {
-                const clampedX = Math.max(10, Math.min(screenPosition.x, window.innerWidth - 210));
-                const clampedY = Math.max(10, Math.min(screenPosition.y, window.innerHeight - 160));
-                setContextMenu({ type: "block", x: clampedX, y: clampedY, id });
-              }}
-              onTargetContextMenu={(screenPosition, name) => {
-                const clampedX = Math.max(10, Math.min(screenPosition.x, window.innerWidth - 210));
-                const clampedY = Math.max(10, Math.min(screenPosition.y, window.innerHeight - 160));
-                setContextMenu({ type: "target", x: clampedX, y: clampedY, target: name });
-              }}
-              showTable={showTable}
-              tablePosition={tablePosition}
-              tableEditing={tableEditing}
-              onSelectTable={() => {
-                setSelectedTarget(undefined);
-                setTcpEditing(false);
-                setSelectedBlockId(null);
-                setTableEditing(true);
-              }}
-              onMoveTable={(position) => {
-                tablePositionRef.current = position;
-                setTablePosition(position);
-              }}
-              onClearSelection={clearSelection}
-            />
-          </div>
-          <div className="sim-footer">
-            <div className="sim-info">
-              <span className="sim-tool">
-                <b>Tool</b> {tool === "pen" ? "tPen" : "tGripper"}
-              </span>
-              <span className="sim-pitch">
-                <b>TCP</b> {tcpPitch === -90 ? "Pion ⬇" : tcpPitch === 0 ? "Poziom ➡" : `${tcpPitch}°`}
-              </span>
-              <span className="sim-target">
-                <b>Target</b> {target ?? "-"}
-              </span>
-              <span className="sim-line">
-                <b>Line</b> {activeLine ?? "-"}
-              </span>
-              <span className="sim-reach">
-                <b>Reach</b> {robotReach.minimum}-{robotReach.maximum} mm
-              </span>
-              {tool === "gripper" && (
-                <span className="sim-block-count">
+
+            <div className="station-bar" role="toolbar" aria-label="Station table modules">
+              <span className="station-label">Table Station:</span>
+              <button
+                className={station.conveyorEnabled ? "active" : ""}
+                aria-pressed={station.conveyorEnabled}
+                onClick={() => updateStation({ conveyorEnabled: !station.conveyorEnabled })}
+                title="Toggle conveyor belt on table (control Run/Dir in Signals -> DO)"
+              >
+                Belt
+              </button>
+              <button
+                className={station.palletEnabled ? "active" : ""}
+                aria-pressed={station.palletEnabled}
+                onClick={() => updateStation({ palletEnabled: !station.palletEnabled })}
+                title="Toggle 3x2 workpiece pallet on table"
+              >
+                Pallet
+              </button>
+              <button
+                className={station.feederEnabled ? "active" : ""}
+                aria-pressed={station.feederEnabled}
+                onClick={() => updateStation({ feederEnabled: !station.feederEnabled })}
+                title="Toggle gravity feeder chute on table"
+              >
+                Feeder
+              </button>
+              <button
+                className={station.scrapBinEnabled ? "active" : ""}
+                aria-pressed={station.scrapBinEnabled}
+                onClick={() => updateStation({ scrapBinEnabled: !station.scrapBinEnabled })}
+                title="Toggle scrap / reject bin on table"
+              >
+                Scrap
+              </button>
+              <button
+                className="sensor-add-btn"
+                onClick={addSensor}
+                disabled={sensors.length >= sensorConfig.maxSensors}
+                title="Add proximity / material sensor with dedicated DI signal"
+              >
+                + Sensor
+              </button>
+              {sensors.map((sensor) => {
+                const triggered = Boolean(inputs[sensor.signalName]);
+                return (
+                  <div
+                    key={sensor.id}
+                    className={`sensor-chip ${selectedSensorId === sensor.id ? "selected" : ""} ${
+                      triggered ? "triggered" : ""
+                    }`}
+                  >
+                    <button
+                      className="sensor-select-btn"
+                      onClick={() => {
+                        setSelectedTarget(undefined);
+                        setTcpEditing(false);
+                        setSelectedBlockId(null);
+                        setTableEditing(false);
+                        setSelectedSensorId(sensor.id);
+                      }}
+                      title={`Select ${sensor.signalName} in 3D view`}
+                    >
+                      <span className="sensor-dot" />
+                      {sensor.signalName}
+                    </button>
+                    <button
+                      className={sensor.mode === "material" ? "sensor-mode-btn material" : "sensor-mode-btn"}
+                      onClick={() => toggleSensorMode(sensor.id)}
+                      title="Toggle between Detection (any block) and Material sensing"
+                    >
+                      {sensor.mode === "detection" ? "Detect" : "Material"}
+                    </button>
+                    {sensor.mode === "material" && (
+                      <button
+                        className="sensor-mat-btn"
+                        onClick={() => toggleSensorMaterial(sensor.id)}
+                        title="Switch detected material (Metal / Plastic)"
+                      >
+                        {sensor.targetMaterial === "metal" ? "Metal" : "Plastic"}
+                      </button>
+                    )}
+                    <button
+                      className="sensor-rot-btn"
+                      onClick={() => rotateSensor(sensor.id, 45)}
+                      title="Rotate sensor +45° around Z axis"
+                    >
+                      {`↻ ${Math.round(sensor.rotationDeg ?? 0)}°`}
+                    </button>
+                    <button
+                      className={
+                        selectedSensorId === sensor.id && sensorGizmoMode === "rotate"
+                          ? "sensor-gizmo-btn active"
+                          : "sensor-gizmo-btn"
+                      }
+                      onClick={() => {
+                        setSelectedTarget(undefined);
+                        setTcpEditing(false);
+                        setSelectedBlockId(null);
+                        setTableEditing(false);
+                        setSelectedSensorId(sensor.id);
+                        setSensorGizmoMode((prev) =>
+                          selectedSensorId === sensor.id && prev === "rotate"
+                            ? "translate"
+                            : "rotate"
+                        );
+                      }}
+                      title="Toggle 3D gizmo between Move and Rotate"
+                    >
+                      {selectedSensorId === sensor.id && sensorGizmoMode === "rotate"
+                        ? "Rot"
+                        : "Move"}
+                    </button>
+                    <button
+                      className="sensor-remove-btn"
+                      onClick={() => removeSensor(sensor.id)}
+                      aria-label={`Remove ${sensor.signalName}`}
+                      title={`Remove ${sensor.signalName}`}
+                    >
+                      ×
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="canvas">
+              <RobotScene
+                station={station}
+                tcp={tcp}
+                tcpPitch={tcpPitch}
+                target={target}
+                trail={trail}
+                targets={targetPositions}
+                visibleTargets={visibleTargets}
+                selectedTarget={selectedTarget}
+                tcpEditing={tcpEditing}
+                onSelectTarget={(name) => {
+                  setTcpEditing(false);
+                  setSelectedBlockId(null);
+                  setTableEditing(false);
+                  setSelectedTarget(name);
+                }}
+                onSelectTcp={() => {
+                  setSelectedTarget(undefined);
+                  setSelectedBlockId(null);
+                  setTableEditing(false);
+                  setTcpEditing(true);
+                }}
+                onMoveTarget={moveTarget}
+                onMoveTcp={moveTcp}
+                onDragStart={pushSceneSnapshot}
+                tool={tool}
+                gripperClosed={Boolean(outputs.doGripper)}
+                fadeWhenOccluding={status !== "Running"}
+                blocks={blocks}
+                heldBlockId={heldBlockId}
+                selectedBlockId={selectedBlockId}
+                onSelectBlock={(id) => {
+                  setSelectedTarget(undefined);
+                  setTcpEditing(false);
+                  setTableEditing(false);
+                  setSelectedSensorId(null);
+                  setSelectedBlockId(id);
+                }}
+                onMoveBlock={(id, position) => {
+                  clearBlockDropTimer(id);
+                  updateBlockPosition(id, position);
+                }}
+                onBlockContextMenu={(screenPosition, id) => {
+                  const clampedX = Math.max(10, Math.min(screenPosition.x, window.innerWidth - 210));
+                  const clampedY = Math.max(10, Math.min(screenPosition.y, window.innerHeight - 170));
+                  setContextMenu({ type: "block", x: clampedX, y: clampedY, id });
+                }}
+                onTargetContextMenu={(screenPosition, name) => {
+                  const clampedX = Math.max(10, Math.min(screenPosition.x, window.innerWidth - 210));
+                  const clampedY = Math.max(10, Math.min(screenPosition.y, window.innerHeight - 170));
+                  setContextMenu({ type: "target", x: clampedX, y: clampedY, target: name });
+                }}
+                sensors={sensors}
+                selectedSensorId={selectedSensorId}
+                sensorGizmoMode={sensorGizmoMode}
+                onSelectSensor={(id) => {
+                  setSelectedTarget(undefined);
+                  setTcpEditing(false);
+                  setTableEditing(false);
+                  setSelectedBlockId(null);
+                  setSelectedSensorId(id);
+                }}
+                onMoveSensor={updateSensorPosition}
+                onRotateSensor={updateSensorRotation}
+                onSensorContextMenu={(screenPosition, id) => {
+                  const clampedX = Math.max(10, Math.min(screenPosition.x, window.innerWidth - 210));
+                  const clampedY = Math.max(10, Math.min(screenPosition.y, window.innerHeight - 170));
+                  setContextMenu({ type: "sensor", x: clampedX, y: clampedY, id });
+                }}
+                showTable={showTable}
+                tablePosition={tablePosition}
+                tableEditing={tableEditing}
+                onSelectTable={() => {
+                  setSelectedTarget(undefined);
+                  setTcpEditing(false);
+                  setSelectedBlockId(null);
+                  setSelectedSensorId(null);
+                  setTableEditing(true);
+                }}
+                onMoveTable={(position) => {
+                  tablePositionRef.current = position;
+                  setTablePosition(position);
+                  settleAllBlocks();
+                }}
+                onClearSelection={clearSelection}
+                cameraCommand={cameraCommand}
+              />
+            </div>
+
+            <div className="sim-footer">
+              <div className="sim-info">
+                <span>
+                  <b>Tool</b> {tool === "pen" ? "tPen" : "tGripper"}
+                </span>
+                <span>
+                  <b>Pitch</b> {tcpPitch}°
+                </span>
+                <span>
+                  <b>Target</b> {target ?? "-"}
+                </span>
+                <span>
+                  <b>Line</b> {activeLine ?? "-"}
+                </span>
+                <span>
+                  <b>Reach</b> {robotReach.minimum}–{robotReach.maximum} mm
+                </span>
+                <span>
                   <b>Blocks</b> {blocks.length}
                 </span>
-              )}
-              {showTable && !tableEditing && (
-                <span className="sim-table">
-                  <b>Table</b> [{tablePosition.map((value) => Math.round(value)).join(", ")}] mm
+                {!tableEditing && (
+                  <span>
+                    <b>Table</b> [{tablePosition.map((v) => Math.round(v)).join(", ")}] mm
+                  </span>
+                )}
+                {selectedTarget && targetPositions[selectedTarget] && (
+                  <span className="sim-edit">
+                    <b>Edit</b> {selectedTarget} [
+                    {targetPositions[selectedTarget].map((v) => Math.round(v)).join(", ")}]
+                  </span>
+                )}
+                {tcpEditing && (
+                  <span className="sim-edit">
+                    <b>Edit</b> TCP
+                  </span>
+                )}
+                {tableEditing && (
+                  <span className="sim-edit">
+                    <b>Edit</b> table [{tablePosition.map((v) => Math.round(v)).join(", ")}]
+                  </span>
+                )}
+                {selectedBlockId &&
+                  (() => {
+                    const b = blocks.find((item) => item.id === selectedBlockId);
+                    const idx = blocks.findIndex((item) => item.id === selectedBlockId);
+                    return b ? (
+                      <span className="sim-edit">
+                        <b>Edit</b> block #{idx + 1} [
+                        {b.position.map((v) => Math.round(v)).join(", ")}]
+                      </span>
+                    ) : null;
+                  })()}
+                <span className="legend">
+                  click item to drag · right-click target or block for options
                 </span>
+              </div>
+            </div>
+          </section>
+        )}
+      </section>
+
+      {!isMobile && consoleOpen && (
+        <div
+          className="bottom-resize-handle"
+          onPointerDown={startBottomResize}
+          role="separator"
+          aria-label="Resize console height"
+          aria-orientation="horizontal"
+        />
+      )}
+
+      {/* Collapsable Console & I/O Dock */}
+      <section className={`bottom ${consoleOpen ? "open" : "collapsed"}`}>
+        <div className="bottom-bar">
+          <div className="bottom-bar-left">
+            <button
+              className="console-collapse-btn"
+              onClick={() => setConsoleOpen((open) => !open)}
+              aria-expanded={consoleOpen}
+              aria-label={consoleOpen ? "Collapse console" : "Expand console"}
+              title={consoleOpen ? "Collapse console" : "Expand console"}
+            >
+              {consoleOpen ? "▼" : "▲"}
+            </button>
+            <button
+              className={`bottom-tab-btn ${!isMobile || bottomTab === "console" ? "active" : ""}`}
+              onClick={() => {
+                setBottomTab("console");
+                if (!consoleOpen) setConsoleOpen(true);
+              }}
+            >
+              CONSOLE <span className="count-pill">{consoleLines.length}</span>
+            </button>
+            {isMobile && (
+              <button
+                className={`bottom-tab-btn ${bottomTab === "signals" ? "active" : ""}`}
+                onClick={() => {
+                  setBottomTab("signals");
+                  if (!consoleOpen) setConsoleOpen(true);
+                }}
+              >
+                SIGNALS
+              </button>
+            )}
+            {awaiting && (
+              <span className="awaiting-badge">WAITING: {awaiting.signal || "COND"}</span>
+            )}
+          </div>
+
+          <div className="bottom-bar-right">
+            {!consoleOpen && consoleLines.length > 0 && (
+              <span className="console-preview">{consoleLines[consoleLines.length - 1]}</span>
+            )}
+            {consoleOpen && (
+              <button
+                className="clear-console-btn"
+                onClick={() => setConsoleLines([])}
+                title="Clear console output"
+              >
+                Clear
+              </button>
+            )}
+          </div>
+        </div>
+
+        {consoleOpen && (
+          <div
+            ref={bottomContentRef}
+            className="bottom-content"
+            style={
+              isMobile
+                ? undefined
+                : {
+                    gridTemplateColumns: `minmax(220px, 1fr) 6px ${Math.min(
+                      signalsWidth,
+                      Math.max(220, viewportWidth - 220 - 6)
+                    )}px`,
+                  }
+            }
+          >
+            {(!isMobile || bottomTab === "console") && (
+              <div className="console">
+                <div className="terminal">
+                  {consoleLines.length === 0 ? (
+                    <div className="empty-console">Console cleared.</div>
+                  ) : (
+                    consoleLines.map((line, index) => (
+                      <div key={index} className={line.includes("ERROR") ? "error-text" : ""}>
+                        {line}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+
+            {!isMobile && (
+              <div
+                className="signals-resize-handle"
+                onPointerDown={startSignalsResize}
+                role="separator"
+                aria-label="Resize console and signals panels"
+                aria-orientation="vertical"
+              />
+            )}
+
+            {(!isMobile || bottomTab === "signals") && (
+              <div
+                ref={signalsPanelRef}
+                className={`signals${signalsPanelWidth < 470 ? " signals-compact" : ""}`}
+                data-cols={signalColumns}
+                style={{ "--signal-cols": String(signalColumns) } as React.CSSProperties}
+              >
+                <div className="tabs">
+                  <b>SIGNALS</b>
+                  <span>
+                    {awaiting ? `WAITING: ${awaiting.signal || "COND"}` : `I/O BOARD · ${signalColumns} COL${signalColumns > 1 ? "S" : ""}`}
+                  </span>
+                </div>
+                <div className="signal-groups">
+                  <SignalGroup
+                    title="DIGITAL INPUTS (DI)"
+                    signals={inputs}
+                    sensors={sensors}
+                    waiting={awaiting?.signal}
+                    onToggle={(name) => {
+                      setInputs((values) => {
+                        const updated = { ...values, [name]: !values[name] };
+                        inputsRef.current = updated;
+                        return updated;
+                      });
+                    }}
+                  />
+                  <SignalGroup
+                    title="DIGITAL OUTPUTS (DO)"
+                    signals={outputs}
+                    onToggle={(name) => {
+                      applyOutputSignal(name, !getSignalValue(outputsRef.current, name));
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </section>
+
+      {contextMenu && (
+        <div
+          className="context-menu"
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onContextMenu={(event) => event.preventDefault()}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {contextMenu.type === "target" ? (
+            <>
+              <b>{contextMenu.target}</b>
+              {targetPositions[contextMenu.target] && (
+                <small>
+                  [{targetPositions[contextMenu.target].map((v) => Math.round(v)).join(", ")}] mm
+                </small>
               )}
-              {selectedTarget && targetPositions[selectedTarget] && (
-                <span className="sim-edit">
-                  <b>Edit</b> {selectedTarget} [{targetPositions[selectedTarget].map((value) => Math.round(value)).join(", ")}]
-                </span>
-              )}
-              {tcpEditing && <span className="sim-edit"><b>Edit</b> TCP</span>}
-              {tableEditing && (
-                <span className="sim-edit">
-                  <b>Edit</b> table [{tablePosition.map((value) => Math.round(value)).join(", ")}]
-                </span>
-              )}
-              {selectedBlockId &&
-                (() => {
-                  const b = blocks.find((item) => item.id === selectedBlockId);
-                  const idx = blocks.findIndex((item) => item.id === selectedBlockId);
-                  return b ? (
-                    <span className="sim-edit">
-                      <b>Edit</b> block #{idx + 1} [{b.position.map((v) => Math.round(v)).join(", ")}]
-                    </span>
-                  ) : null;
+              <button
+                onClick={() => {
+                  setSelectedTarget(contextMenu.target);
+                  pushSceneSnapshot();
+                  const newPos: [number, number, number] = [
+                    Math.round(tcpRef.current[0]),
+                    Math.round(tcpRef.current[1]),
+                    Math.round(tcpRef.current[2]),
+                  ];
+                  targetPositionsRef.current[contextMenu.target] = newPos;
+                  setTargetPositions({ ...targetPositionsRef.current });
+                  setContextMenu(undefined);
+                  log(`[ModPos] Updated ${contextMenu.target} to [${newPos.join(", ")}] mm.`);
+                }}
+              >
+                Set to current TCP
+              </button>
+              <button onClick={() => removeTarget(contextMenu.target)}>Remove point</button>
+              <button className="secondary" onClick={() => setContextMenu(undefined)}>
+                Cancel
+              </button>
+            </>
+          ) : contextMenu.type === "sensor" ? (
+            <>
+              {(() => {
+                const s = sensors.find((item) => item.id === contextMenu.id);
+                return (
+                  <>
+                    <b>{s ? s.signalName : "Sensor"}</b>
+                    {s && (
+                      <small>
+                        {s.mode === "detection"
+                          ? "Detection (any block)"
+                          : `Material (${s.targetMaterial})`}
+                      </small>
+                    )}
+                    <button onClick={() => toggleSensorMode(contextMenu.id)}>
+                      {s?.mode === "detection" ? "Switch to Material" : "Switch to Detection"}
+                    </button>
+                    {s?.mode === "material" && (
+                      <button onClick={() => toggleSensorMaterial(contextMenu.id)}>
+                        {s.targetMaterial === "metal" ? "Target: Plastic" : "Target: Metal"}
+                      </button>
+                    )}
+                    <button onClick={() => rotateSensor(contextMenu.id, 45)}>Rotate +45°</button>
+                    <button
+                      onClick={() => {
+                        setSelectedSensorId(contextMenu.id);
+                        setSensorGizmoMode((prev) => (prev === "rotate" ? "translate" : "rotate"));
+                        setContextMenu(undefined);
+                      }}
+                    >
+                      {sensorGizmoMode === "rotate" ? "Gizmo: Move" : "Gizmo: Rotate"}
+                    </button>
+                    <button onClick={() => removeSensor(contextMenu.id)}>Remove sensor</button>
+                    <button className="secondary" onClick={() => setContextMenu(undefined)}>
+                      Cancel
+                    </button>
+                  </>
+                );
+              })()}
+            </>
+          ) : (
+            <>
+              <b>
+                {(() => {
+                  const idx = blocks.findIndex((b) => b.id === contextMenu.id);
+                  const b = blocks[idx];
+                  return `Block #${idx + 1}${
+                    b ? ` [${b.position.map((v) => Math.round(v)).join(", ")}]` : ""
+                  }`;
                 })()}
-              <span className="legend">right-click a custom point or block to remove</span>
+              </b>
+              <button onClick={() => toggleBlockMaterial(contextMenu.id)}>
+                Toggle material
+              </button>
+              <button onClick={() => removeBlock(contextMenu.id)}>Remove block</button>
+              <button className="secondary" onClick={() => setContextMenu(undefined)}>
+                Cancel
+              </button>
+            </>
+          )}
+        </div>
+      )}
+
+      {newTargetPoint && (
+        <div className="target-dialog-backdrop" onMouseDown={() => setNewTargetPoint(undefined)}>
+          <div
+            className="target-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Add point at TCP"
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <b>Add point at TCP</b>
+            <small>[{newTargetPoint.map((value) => Math.round(value)).join(", ")}] mm</small>
+            <label>
+              Name
+              <input
+                autoFocus
+                value={targetName}
+                onChange={(event) => setTargetName(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") createTarget();
+                  if (event.key === "Escape") setNewTargetPoint(undefined);
+                }}
+                placeholder="pCustom"
+              />
+            </label>
+            <div>
+              <button onClick={() => setNewTargetPoint(undefined)}>Cancel</button>
+              <button className="confirm" onClick={createTarget}>
+                Add point
+              </button>
             </div>
           </div>
-        </section>
-    </section>
-    <div className="bottom-resize-handle" onPointerDown={startBottomResize} role="separator" aria-label="Zmien wysokosc konsoli i sygnalow" aria-orientation="horizontal" />
-    <section className="bottom"><div className="console"><div className="tabs"><b>CONSOLE</b><span>DEBUGGER</span></div><div className="terminal">{consoleLines.map((line, index) => <div key={`${line}-${index}`} className={line.includes("BLAD") ? "error-text" : ""}>{line}</div>)}</div></div><div className="signals"><div className="tabs"><b>SIGNALS</b><span>{awaiting ? `WAITING: ${awaiting.signal}` : "I/O BOARD"}</span></div><div className="signal-groups">
-        <SignalGroup
-          title="CYFROWE WEJŚCIA (DI)"
-          signals={inputs}
-          waiting={awaiting?.signal}
-          onToggle={(name) => {
-            setInputs((values) => {
-              const newVal = !values[name];
-              const updated = { ...values, [name]: newVal };
-              inputsRef.current = updated;
+        </div>
+      )}
+      {docsOpen && (
+        <div
+          className="docs-backdrop"
+          onMouseDown={() => setDocsOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setDocsOpen(false);
+          }}
+        >
+          <div
+            className="docs-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="ABB RAPID Language Reference"
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <div className="docs-header">
+              <div>
+                <b>ABB RAPID Language Reference</b>
+                <small>Syntax, instructions, control flow & builtins</small>
+              </div>
+              <button
+                className="docs-close"
+                onClick={() => setDocsOpen(false)}
+                aria-label="Close RAPID Reference"
+              >
+                ×
+              </button>
+            </div>
 
-              // If user manually clears B4 or B2 (simulating operator taking workpiece from packaging station)
-              if ((name === "B4" || name === "B2") && !newVal) {
-                setBlocks((prev) => {
-                  const next = prev.filter(
-                    (b) => !(Math.abs(b.position[0] - (-310)) < 40 && Math.abs(b.position[1] - 440) < 50)
+            <div className="docs-toolbar">
+              <input
+                autoFocus
+                value={docsSearch}
+                onChange={(e) => setDocsSearch(e.target.value)}
+                placeholder="Search instructions (e.g. FOR, WaitUntil, FUNC, Offs)..."
+                aria-label="Search RAPID documentation"
+              />
+              <div className="docs-categories">
+                {["All", "Structure", "Data & Types", "Control Flow", "Wait", "I/O", "Motion", "Math & HMI"].map(
+                  (cat) => (
+                    <button
+                      key={cat}
+                      className={docsCategory === cat ? "active" : ""}
+                      onClick={() => setDocsCategory(cat)}
+                    >
+                      {cat}
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
+
+            <div className="docs-list">
+              {rapidDocEntries
+                .filter((entry) => docsCategory === "All" || entry.category === docsCategory)
+                .filter((entry) => {
+                  const q = docsSearch.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    entry.title.toLowerCase().includes(q) ||
+                    entry.signature.toLowerCase().includes(q) ||
+                    entry.description.toLowerCase().includes(q)
                   );
-                  blocksRef.current = next;
-                  return next;
-                });
-              }
-
-              return updated;
-            });
-          }}
-        />
-        <SignalGroup
-          title="CYFROWE WYJŚCIA (DO)"
-          signals={outputs}
-          onToggle={(name) => {
-            if (name === "doGripper") {
-              setGripperOutput(!outputs.doGripper);
-            } else if (name === "do_ChwytakON") {
-              const nextVal = !outputs["do_ChwytakON"];
-              setOutputs((values) => {
-                const updated = { ...values, do_ChwytakON: nextVal };
-                outputsRef.current = updated;
-                return updated;
-              });
-              if (nextVal) {
-                setGripperOutput(true);
-              }
-            } else if (name === "do_ChwytakOFF") {
-              const nextVal = !outputs["do_ChwytakOFF"];
-              setOutputs((values) => {
-                const updated = { ...values, do_ChwytakOFF: nextVal };
-                outputsRef.current = updated;
-                return updated;
-              });
-              if (nextVal) {
-                setGripperOutput(false);
-              }
-            } else {
-              setOutputs((values) => {
-                const updated = { ...values, [name]: !values[name] };
-                outputsRef.current = updated;
-                return updated;
-              });
-            }
-          }}
-        />
-      </div></div>
-    {contextMenu && (
-      <div
-        className="context-menu"
-        style={{ left: contextMenu.x, top: contextMenu.y }}
-        onContextMenu={(event) => event.preventDefault()}
-        onClick={(event) => event.stopPropagation()}
-      >
-        {contextMenu.type === "target" ? (
-          <>
-            <b>{contextMenu.target}</b>
-            {targetPositions[contextMenu.target] && (
-              <small>
-                [{targetPositions[contextMenu.target].map((v) => Math.round(v)).join(", ")}] mm
-              </small>
-            )}
-            <button onClick={() => removeTarget(contextMenu.target)}>Usuń punkt</button>
-            <button className="secondary" onClick={() => setContextMenu(undefined)}>
-              Anuluj
-            </button>
-          </>
-        ) : (
-          <>
-            <b>
-              {(() => {
-                const idx = blocks.findIndex((b) => b.id === contextMenu.id);
-                const b = blocks[idx];
-                return `Block #${idx + 1}${
-                  b ? ` [${b.position.map((v) => Math.round(v)).join(", ")}]` : ""
-                }`;
-              })()}
-            </b>
-            <button onClick={() => removeBlock(contextMenu.id)}>Usuń blok</button>
-            <button className="secondary" onClick={() => setContextMenu(undefined)}>
-              Anuluj
-            </button>
-          </>
-        )}
-      </div>
-    )}
-    {newTargetPoint && <div className="target-dialog-backdrop" onMouseDown={() => setNewTargetPoint(undefined)}><div className="target-dialog" role="dialog" aria-modal="true" aria-label="Dodaj punkt" onMouseDown={(event) => event.stopPropagation()}><b>Add point at TCP</b><small>[{newTargetPoint.map((value) => Math.round(value)).join(", ")}] mm</small><label>Name<input autoFocus value={targetName} onChange={(event) => setTargetName(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") createTarget(); if (event.key === "Escape") setNewTargetPoint(undefined); }} placeholder="pCustom" /></label><div><button onClick={() => setNewTargetPoint(undefined)}>Cancel</button><button className="confirm" onClick={createTarget}>Add point</button></div></div></div>}
-    </section>
-    </>)}
-      {viewingTask && (
-      <TaskDetailsModal
-        task={viewingTask}
-        onClose={() => setViewingTask(undefined)}
-        onLoadTask={(taskToLoad: Task) => {
-          selectTask(taskToLoad);
-          setViewingTask(undefined);
-        }}
-        isSelected={selectedTask?.id === viewingTask.id}
-      />
-    )}
-    {viewingLecture && (
-      <LessonLectureModal
-        example={viewingLecture}
-        onClose={() => setViewingLecture(undefined)}
-        onLoadExample={(ex) => {
-          selectExample(ex);
-          setViewingLecture(undefined);
-        }}
-        isSelected={!selectedTask && selected?.id === viewingLecture.id}
-      />
-    )}
-  </main>;
+                })
+                .map((entry) => (
+                  <article key={entry.title} className="docs-card">
+                    <div className="docs-card-top">
+                      <b>{entry.title}</b>
+                      <span className="docs-cat-badge">{entry.category}</span>
+                    </div>
+                    <code className="docs-sig">{entry.signature}</code>
+                    <p>{entry.description}</p>
+                    <pre className="docs-snippet">{entry.snippet}</pre>
+                  </article>
+                ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </main>
+  );
 }
 
 function SignalGroup({
   title,
   signals,
+  sensors = [],
   waiting,
   onToggle,
 }: {
   title: string;
   signals: SignalMap;
+  sensors?: SensorItem[];
   waiting?: string;
   onToggle?: (name: string) => void;
 }) {
   return (
     <div className="signal-group">
       <small>{title}</small>
-      {Object.entries(signals).map(([name, value]) => {
-        const isWaiting = Boolean(waiting && waiting.toLowerCase() === name.toLowerCase());
-        return (
-          <button
-            key={name}
-            disabled={!onToggle}
-            onClick={() => onToggle?.(name)}
-            className={`signal ${value ? "on" : ""} ${isWaiting ? "waiting" : ""}`}
-            title={
-              isWaiting
-                ? `Oczekiwanie na ${name} = 1. Kliknij, aby aktywować sygnał!`
-                : `Kliknij, aby przełączyć stan sygnału ${name} (${value ? "1 -> 0" : "0 -> 1"})`
-            }
-          >
-            <span className="led" />
-            <span>{name}</span>
-            <b>{value ? "1" : "0"}</b>
-          </button>
-        );
-      })}
+      <div className="signal-list">
+        {Object.entries(signals).map(([name, value]) => {
+          const isWaiting = Boolean(waiting && waiting.toLowerCase() === name.toLowerCase());
+          const key = name.toLowerCase();
+          const linkedSensor = sensors.find((s) => s.signalName.toLowerCase() === key);
+          const roleHint =
+            key === "doconveyorrun"
+              ? value
+                ? "Belt: Run"
+                : "Belt: Stop"
+              : key === "doconveyorrev"
+              ? value
+                ? "Dir: ← (-X)"
+                : "Dir: → (+X)"
+              : linkedSensor
+              ? linkedSensor.mode === "detection"
+                ? "Detect"
+                : linkedSensor.targetMaterial === "metal"
+                ? "Mat: Metal"
+                : "Mat: Plastic"
+              : null;
+          return (
+            <button
+              key={name}
+              disabled={!onToggle}
+              onClick={() => onToggle?.(name)}
+              className={`signal ${value ? "on" : ""} ${isWaiting ? "waiting" : ""}`}
+              title={
+                isWaiting
+                  ? `Waiting for ${name}. Click to toggle!`
+                  : roleHint
+                  ? `${name} (${roleHint}) — click to toggle`
+                  : `Toggle ${name} (${value ? "1 -> 0" : "0 -> 1"})`
+              }
+            >
+              <span className="led" />
+              <span>{name}</span>
+              {roleHint && <em className="signal-note">{roleHint}</em>}
+              <b>{value ? "1" : "0"}</b>
+            </button>
+          );
+        })}
+      </div>
     </div>
   );
 }
