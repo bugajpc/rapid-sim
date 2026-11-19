@@ -4,15 +4,26 @@ import {
   evaluateExpression,
   setVariableByPath,
   extractPosFromValue,
+  extractWorkObjectFromValue,
   targets,
 } from "../src/rapid.ts";
 import {
   blockConfig,
+  checkObstacleCollision,
+  computeWorkObjectFromThreePoints,
   defaultStationConfig,
   defaultTablePosition,
+  defaultWorkObjects,
   evaluateSensor,
+  getBlockHeight,
+  getBlockTone,
   getFloorZ,
+  getSurfaceFloorZ,
+  inferToolFromName,
+  inverseTransformWorkObjectPoint,
+  isAtFeederNest,
   isOverConveyor,
+  isPenOnDrawingSheet,
   isReachable,
   robotGeometry,
   robotReach,
@@ -20,6 +31,7 @@ import {
   shoulderDistance,
   stationLayout,
   tableConfig,
+  transformWorkObjectPoint,
 } from "../src/robotConfig.ts";
 
 function runTest(name, fn) {
@@ -584,6 +596,512 @@ runTest("Compact IF executes user PROC with space-separated arguments", () => {
   const { logs } = executeCompiledSync(code);
   if (!logs.some((l) => l.includes("CompactCount=7"))) {
     throw new Error(`Expected CompactCount=7 in logs, got: ${JSON.stringify(logs)}`);
+  }
+});
+
+runTest("getSurfaceFloorZ and getFloorZ with currentZ prevent upward ratcheting and drag-snap", () => {
+  const [tx, ty] = defaultTablePosition;
+  const beltPos = [tx + stationLayout.conveyor.localX, ty + stationLayout.conveyor.localY];
+  const beltOff = { ...defaultStationConfig, conveyorEnabled: false };
+  const beltOn = { ...defaultStationConfig, conveyorEnabled: true };
+
+  // Existing block on the belt should not affect getSurfaceFloorZ
+  const surfaceFlat = getSurfaceFloorZ(beltPos[0], beltPos[1], true, defaultTablePosition, beltOff);
+  const surfaceBelt = getSurfaceFloorZ(beltPos[0], beltPos[1], true, defaultTablePosition, beltOn);
+  if (surfaceFlat !== tableConfig.topZ + blockConfig.halfSize) {
+    throw new Error(`Expected flat surfaceZ=225, got ${surfaceFlat}`);
+  }
+  if (surfaceBelt !== tableConfig.topZ + stationLayout.conveyor.beltHeight + blockConfig.halfSize) {
+    throw new Error(`Expected belt surfaceZ=251, got ${surfaceBelt}`);
+  }
+
+  // Same-height neighbor must not jump onto adjacent block
+  const twoSideBySide = [
+    { id: "a", position: [beltPos[0], beltPos[1], 225] },
+    { id: "b", position: [beltPos[0] + 10, beltPos[1], 225] },
+  ];
+  const sameHeightFloor = getFloorZ(
+    beltPos[0],
+    beltPos[1],
+    true,
+    defaultTablePosition,
+    twoSideBySide,
+    "a",
+    beltOff,
+    225
+  );
+  if (sameHeightFloor !== 225) {
+    throw new Error(`Expected same-height floorZ=225, got ${sameHeightFloor}`);
+  }
+
+  // Block dragged below or slightly overlapping above an upper/neighbor block stays below
+  const upperBlockOnly = [{ id: "top", position: [beltPos[0], beltPos[1], 275] }];
+  for (const probeZ of [150, 225, 240]) {
+    const fz = getFloorZ(
+      beltPos[0],
+      beltPos[1],
+      true,
+      defaultTablePosition,
+      [{ id: "low", position: [beltPos[0], beltPos[1], 225] }],
+      "probe",
+      beltOff,
+      probeZ
+    );
+    if (fz !== 225) {
+      throw new Error(`Expected overlap floorZ=225 for probeZ=${probeZ}, got ${fz}`);
+    }
+  }
+  const underUpper = getFloorZ(
+    beltPos[0],
+    beltPos[1],
+    true,
+    defaultTablePosition,
+    upperBlockOnly,
+    "lower",
+    beltOff,
+    225
+  );
+  if (underUpper !== 225) {
+    throw new Error(`Expected block below upper block to remain at 225, got ${underUpper}`);
+  }
+
+  // Block dropped from clearly above stacks cleanly
+  const lowerBlockOnly = [{ id: "low", position: [beltPos[0], beltPos[1], 225] }];
+  for (const upperZ of [275, 320]) {
+    const stackFz = getFloorZ(
+      beltPos[0],
+      beltPos[1],
+      true,
+      defaultTablePosition,
+      lowerBlockOnly,
+      "upper",
+      beltOff,
+      upperZ
+    );
+    if (stackFz !== 275) {
+      throw new Error(`Expected upper block at Z=${upperZ} to stack at 275, got ${stackFz}`);
+    }
+  }
+
+  // Repeated bottom-to-top station toggling never ratchets stacked blocks upward
+  let stacked = [
+    { id: "b1", position: [beltPos[0], beltPos[1], 225] },
+    { id: "b2", position: [beltPos[0], beltPos[1], 275] },
+  ];
+  const settleBottomUp = (blocks, st) => {
+    const next = blocks.map((b) => ({ ...b, position: [...b.position] }));
+    const order = next.map((_, i) => i).sort((a, b) => next[a].position[2] - next[b].position[2]);
+    for (const idx of order) {
+      const b = next[idx];
+      b.position[2] = getFloorZ(
+        b.position[0],
+        b.position[1],
+        true,
+        defaultTablePosition,
+        next,
+        b.id,
+        st,
+        b.position[2]
+      );
+    }
+    return next;
+  };
+  for (let cycle = 0; cycle < 4; cycle++) {
+    stacked = settleBottomUp(stacked, beltOn);
+    if (stacked[0].position[2] !== 251 || stacked[1].position[2] !== 301) {
+      throw new Error(
+        `Belt ON cycle ${cycle}: expected [251, 301], got [${stacked[0].position[2]}, ${stacked[1].position[2]}]`
+      );
+    }
+    stacked = settleBottomUp(stacked, beltOff);
+    if (stacked[0].position[2] !== 225 || stacked[1].position[2] !== 275) {
+      throw new Error(
+        `Belt OFF cycle ${cycle}: expected [225, 275], got [${stacked[0].position[2]}, ${stacked[1].position[2]}]`
+      );
+    }
+  }
+});
+
+runTest("wobjdata rotation transform, Conf/Acc/VelSet, Clock ops, and TPRead* compilation", () => {
+  const code = `MODULE MainModule
+    TASK PERS wobjdata wobjRot := [FALSE,TRUE,"",[[100,400,200],[0.70710678,0,0,0.70710678]],[[0,0,0],[1,0,0,0]]];
+    TASK PERS tooldata tCustom := [TRUE,[[0,0,150],[1,0,0,0]],[0.5,[0,0,50],[1,0,0,0],0,0,0]];
+    VAR clock clk1;
+    VAR num nVal := 0;
+    VAR num nBtn := 0;
+
+    PROC main()
+      ConfJ \\Off;
+      ConfL \\Off;
+      AccSet 50, 50;
+      VelSet 60, 400;
+      ClkReset clk1;
+      ClkStart clk1;
+      ClkStop clk1;
+      TPReadNum nVal, "Qty?";
+      TPReadFK nBtn, "Mode?", "Auto", "Man", stEmpty, stEmpty, stEmpty;
+    ENDPROC
+  ENDMODULE`;
+  const res = compile(code);
+  if (res.error) throw new Error(`Compile error: ${res.error}`);
+
+  const rawWobj = res.initialVariables?.wobjrot;
+  const parsedWobj = extractWorkObjectFromValue(rawWobj);
+  if (!parsedWobj) throw new Error("Expected extractWorkObjectFromValue to parse wobjRot");
+  const transformed = transformWorkObjectPoint([50, 0, 25], parsedWobj);
+  if (
+    Math.abs(transformed[0] - 100) > 0.05 ||
+    Math.abs(transformed[1] - 450) > 0.05 ||
+    Math.abs(transformed[2] - 225) > 0.05
+  ) {
+    throw new Error(`Expected transformed [100, 450, 225], got ${JSON.stringify(transformed)}`);
+  }
+
+  const noops = res.commands.filter((c) => c.type === "noop");
+  const velCmd = res.commands.find((c) => c.type === "velSet");
+  const tpNum = res.commands.find((c) => c.type === "tpReadNum");
+  const tpFk = res.commands.find((c) => c.type === "tpReadFK");
+  if (noops.length !== 3 || !velCmd || !tpNum || !tpFk) {
+    throw new Error(`Unexpected command breakdown: ${JSON.stringify(res.commands.map((c) => c.type))}`);
+  }
+
+  // Deterministic clock test via ClkRead
+  const clockVars = {
+    clk1: { __rapidClock: true, running: true, elapsedSec: 1.25, startedAtMs: 1000 },
+  };
+  const elapsed = evaluateExpression("ClkRead(clk1)", {
+    variables: clockVars,
+    nowMs: 3000,
+    speedScale: 1,
+  });
+  if (Math.abs(elapsed - 3.25) > 1e-6) {
+    throw new Error(`Expected ClkRead(clk1)=3.25, got ${elapsed}`);
+  }
+  const emptyStr = evaluateExpression("stEmpty", { variables: {} });
+  if (emptyStr !== "") {
+    throw new Error(`Expected stEmpty="", got ${JSON.stringify(emptyStr)}`);
+  }
+});
+
+runTest("getBlockTone, vertical B5 sensor, optical light/dark sensor, and operatorPanel bounds", () => {
+  if (getBlockTone({ id: "t1", position: [0, 350, 225], tone: "light" }) !== "light") {
+    throw new Error("Explicit light tone mismatch");
+  }
+  if (getBlockTone({ id: "t2", position: [0, 350, 225], tone: "dark" }) !== "dark") {
+    throw new Error("Explicit dark tone mismatch");
+  }
+  if (getBlockTone({ id: "t3", position: [0, 350, 225], color: "#f8fafc" }) !== "light") {
+    throw new Error("Expected #f8fafc to evaluate as light tone");
+  }
+  if (getBlockTone({ id: "t4", position: [0, 350, 225], color: "#111827" }) !== "dark") {
+    throw new Error("Expected #111827 to evaluate as dark tone");
+  }
+
+  // Vertical upward Z+ inductive sensor B5
+  const b5VerticalMetal = {
+    id: "sb5",
+    signalName: "diB5",
+    position: [0, 350, 221],
+    orientation: "vertical",
+    mode: "material",
+    targetMaterial: "metal",
+    rangeMm: sensorConfig.defaultRangeMm,
+  };
+  if (
+    !evaluateSensor(b5VerticalMetal, [
+      { id: "m1", position: [0, 350, 275], material: "metal" },
+    ])
+  ) {
+    throw new Error("Expected vertical B5 metal sensor to trigger on metal block above it (Z=275)");
+  }
+  if (
+    evaluateSensor(b5VerticalMetal, [
+      { id: "p1", position: [0, 350, 275], material: "plastic" },
+    ])
+  ) {
+    throw new Error("Expected vertical B5 metal sensor NOT to trigger on plastic block");
+  }
+  if (
+    evaluateSensor(b5VerticalMetal, [
+      { id: "hi", position: [0, 350, 340], material: "metal" },
+    ])
+  ) {
+    throw new Error("Expected vertical B5 sensor NOT to trigger out of Z range (Z=340)");
+  }
+  if (
+    evaluateSensor(b5VerticalMetal, [
+      { id: "off", position: [80, 350, 275], material: "metal" },
+    ])
+  ) {
+    throw new Error("Expected vertical B5 sensor NOT to trigger when horizontally offset");
+  }
+
+  // Optical light/dark sensor
+  const lightBlock = { id: "bl", position: [90, 335, 251], material: "plastic", tone: "light" };
+  const darkBlock = { id: "bd", position: [90, 335, 251], material: "plastic", tone: "dark" };
+  const optLight = {
+    id: "soptl",
+    signalName: "diOptLight",
+    position: [90, 275, 221],
+    rotationDeg: 0,
+    mode: "optical",
+    targetMaterial: "plastic",
+    targetTone: "light",
+  };
+  const optDark = { ...optLight, id: "soptd", signalName: "diOptDark", targetTone: "dark" };
+  if (!evaluateSensor(optLight, [lightBlock]) || evaluateSensor(optLight, [darkBlock])) {
+    throw new Error("Optical light sensor mismatch");
+  }
+  if (!evaluateSensor(optDark, [darkBlock]) || evaluateSensor(optDark, [lightBlock])) {
+    throw new Error("Optical dark sensor mismatch");
+  }
+
+  // Operator panel footprint inside 800x420 table and clear of other modules
+  const op = stationLayout.operatorPanel;
+  const opBox = {
+    xMin: op.localX - op.width / 2,
+    xMax: op.localX + op.width / 2,
+    yMin: op.localY - op.depth / 2,
+    yMax: op.localY + op.depth / 2,
+  };
+  if (
+    opBox.xMin < -tableConfig.width / 2 ||
+    opBox.xMax > tableConfig.width / 2 ||
+    opBox.yMin < -tableConfig.depth / 2 ||
+    opBox.yMax > tableConfig.depth / 2
+  ) {
+    throw new Error(`Operator panel exceeds table bounds: ${JSON.stringify(opBox)}`);
+  }
+  const otherBoxes = [
+    {
+      name: "conveyor",
+      xMin: stationLayout.conveyor.localX - stationLayout.conveyor.length / 2,
+      xMax: stationLayout.conveyor.localX + stationLayout.conveyor.length / 2,
+      yMin: stationLayout.conveyor.localY - stationLayout.conveyor.width / 2,
+      yMax: stationLayout.conveyor.localY + stationLayout.conveyor.width / 2,
+    },
+    {
+      name: "feeder",
+      xMin: stationLayout.feeder.localX - stationLayout.feeder.width / 2,
+      xMax: stationLayout.feeder.localX + stationLayout.feeder.width / 2,
+      yMin: stationLayout.feeder.localY - stationLayout.feeder.depth / 2,
+      yMax: stationLayout.feeder.localY + stationLayout.feeder.depth / 2,
+    },
+    {
+      name: "pallet",
+      xMin: stationLayout.pallet.localX - stationLayout.pallet.width / 2,
+      xMax: stationLayout.pallet.localX + stationLayout.pallet.width / 2,
+      yMin: stationLayout.pallet.localY - stationLayout.pallet.depth / 2,
+      yMax: stationLayout.pallet.localY + stationLayout.pallet.depth / 2,
+    },
+    {
+      name: "scrapBin",
+      xMin: stationLayout.scrapBin.localX - stationLayout.scrapBin.width / 2,
+      xMax: stationLayout.scrapBin.localX + stationLayout.scrapBin.width / 2,
+      yMin: stationLayout.scrapBin.localY - stationLayout.scrapBin.depth / 2,
+      yMax: stationLayout.scrapBin.localY + stationLayout.scrapBin.depth / 2,
+    },
+  ];
+  for (const mod of otherBoxes) {
+    const overlap =
+      opBox.xMin < mod.xMax &&
+      opBox.xMax > mod.xMin &&
+      opBox.yMin < mod.yMax &&
+      opBox.yMax > mod.yMin;
+    if (overlap) {
+      throw new Error(`Operator panel overlaps ${mod.name}!`);
+    }
+  }
+});
+
+runTest("Etap 3: Obstacles AABB collision, mixed 50/30mm stacking, extra bins/pallets, and feeder nest", () => {
+  // 1. Wall obstacle [0, 440, 200] with size [16, 110, 120] -> top at Z = 320
+  const wall = {
+    id: "obs-wall",
+    label: "Wall 1",
+    kind: "wall",
+    position: [0, 440, 200],
+    size: [16, 110, 120],
+  };
+  if (!checkObstacleCollision([0, 440, 260], null, [wall])) {
+    throw new Error("Expected TCP at [0, 440, 260] to collide with wall");
+  }
+  if (checkObstacleCollision([0, 440, 340], null, [wall])) {
+    throw new Error("Expected unloaded TCP at Z=340 to clear wall top at Z=320");
+  }
+  const held50 = { id: "held-50", position: [0, 440, 340], heightMm: 50 };
+  if (!checkObstacleCollision([0, 440, 340], held50, [wall])) {
+    throw new Error("Expected TCP at Z=340 holding 50mm block (minZ=316) to collide with wall");
+  }
+  if (checkObstacleCollision([0, 440, 360], held50, [wall])) {
+    throw new Error("Expected TCP at Z=360 holding 50mm block (minZ=336) to clear wall");
+  }
+
+  // 2. Gate obstacle [0, 440, 200] with size [150, 22, 130] -> X opening [-57..57], Z [200..310]
+  const gate = {
+    id: "obs-gate",
+    label: "Gate 1",
+    kind: "gate",
+    position: [0, 440, 200],
+    size: [150, 22, 130],
+  };
+  if (checkObstacleCollision([0, 440, 250], held50, [gate])) {
+    throw new Error("Expected TCP + 50mm block to pass cleanly through center gate opening");
+  }
+  if (!checkObstacleCollision([62, 440, 250], null, [gate])) {
+    throw new Error("Expected TCP at X=62 to collide with right gate pillar");
+  }
+  if (!checkObstacleCollision([0, 440, 315], null, [gate])) {
+    throw new Error("Expected TCP at Z=315 to collide with gate top lintel");
+  }
+
+  // 3. Rotated 90 deg gate [0, 440, 200] with size [22, 150, 130] -> Y pillars near 440 +/- 66
+  const gateRot = {
+    id: "obs-gate-rot",
+    label: "Gate 90",
+    kind: "gate",
+    position: [0, 440, 200],
+    size: [22, 150, 130],
+  };
+  if (checkObstacleCollision([0, 440, 250], null, [gateRot])) {
+    throw new Error("Expected TCP at center of rotated gate to pass through opening");
+  }
+  if (!checkObstacleCollision([0, 502, 250], null, [gateRot])) {
+    throw new Error("Expected TCP at Y=502 to collide with far Y pillar of rotated gate");
+  }
+
+  // 4. getBlockHeight, mixed 50/30mm floor & stacking, plus movable extra bin/pallet surfaces
+  if (getBlockHeight(undefined) !== 50 || getBlockHeight({ heightMm: 30 }) !== 30) {
+    throw new Error("Unexpected getBlockHeight result");
+  }
+  const [tx, ty] = defaultTablePosition;
+  const flat30 = getSurfaceFloorZ(tx, ty, true, defaultTablePosition, defaultStationConfig, 30);
+  if (flat30 !== 215) {
+    throw new Error(`Expected 30mm block on table surface floorZ=215, got ${flat30}`);
+  }
+  const base50 = [{ id: "b50", position: [tx, ty, 225], heightMm: 50 }];
+  const stack30on50 = getFloorZ(
+    tx,
+    ty,
+    true,
+    defaultTablePosition,
+    base50,
+    "b30",
+    defaultStationConfig,
+    280,
+    30
+  );
+  if (stack30on50 !== 265) {
+    throw new Error(`Expected 30mm block stacked on 50mm block Z=265, got ${stack30on50}`);
+  }
+  const extraBin = { id: "bin-1", kind: "bin", label: "Bin 1", position: [tx + 160, ty + 80] };
+  const extraPallet = { id: "pal-1", kind: "pallet", label: "Pallet 1", position: [tx - 120, ty + 80] };
+  const binZ50 = getSurfaceFloorZ(
+    tx + 160,
+    ty + 80,
+    true,
+    defaultTablePosition,
+    defaultStationConfig,
+    50,
+    [extraBin, extraPallet]
+  );
+  if (binZ50 !== 231) {
+    throw new Error(`Expected 50mm block in extra bin Z=231, got ${binZ50}`);
+  }
+  const palZ30 = getSurfaceFloorZ(
+    tx - 120,
+    ty + 80,
+    true,
+    defaultTablePosition,
+    defaultStationConfig,
+    30,
+    [extraBin, extraPallet]
+  );
+  if (palZ30 !== 225) {
+    throw new Error(`Expected 30mm block on extra pallet Z=225, got ${palZ30}`);
+  }
+
+  // 5. isAtFeederNest check
+  const nestPos = [tx + stationLayout.feeder.nestLocalX, ty + stationLayout.feeder.nestLocalY, 233];
+  if (!isAtFeederNest(nestPos, defaultTablePosition)) {
+    throw new Error("Expected feeder nest coordinates to match isAtFeederNest");
+  }
+  if (isAtFeederNest([0, 440, 225], defaultTablePosition)) {
+    throw new Error("Expected center table block NOT to match isAtFeederNest");
+  }
+});
+
+runTest("Etap 4: Drawing sheet pen contact, rotated wobj1 inverse transform, 3-point teach, and tool auto-switch", () => {
+  const wobjRot35 = { name: "wobj1", uframe: [-90, 420, 200], rotZ: 35 };
+  const localPt = [45, 70, 12];
+  const worldPt = transformWorkObjectPoint(localPt, wobjRot35);
+  const roundTrip = inverseTransformWorkObjectPoint(worldPt, wobjRot35);
+  if (
+    Math.abs(roundTrip[0] - localPt[0]) > 1e-9 ||
+    Math.abs(roundTrip[1] - localPt[1]) > 1e-9 ||
+    Math.abs(roundTrip[2] - localPt[2]) > 1e-9
+  ) {
+    throw new Error(`Expected round-trip [45, 70, 12], got ${JSON.stringify(roundTrip)}`);
+  }
+
+  const wobjRot30 = { name: "wobj1", uframe: [...defaultWorkObjects.wobj1.uframe], rotZ: 30 };
+  const onSheet = transformWorkObjectPoint([100, 80, 0], wobjRot30);
+  const liftedPen = transformWorkObjectPoint([100, 80, 25], wobjRot30);
+  const offSheet = transformWorkObjectPoint([300, 80, 0], wobjRot30);
+  if (!isPenOnDrawingSheet(onSheet, wobjRot30)) {
+    throw new Error("Expected pen at sheet local [100, 80, 0] to touch drawing sheet");
+  }
+  if (isPenOnDrawingSheet(liftedPen, wobjRot30)) {
+    throw new Error("Expected lifted pen at +25mm Z NOT to leave ink on drawing sheet");
+  }
+  if (isPenOnDrawingSheet(offSheet, wobjRot30)) {
+    throw new Error("Expected pen outside 260x180 sheet bounds NOT to leave ink");
+  }
+
+  const calibrated = computeWorkObjectFromThreePoints(
+    [-90, 420, 200],
+    [-90 + 100 * Math.cos(Math.PI / 6), 420 + 100 * Math.sin(Math.PI / 6), 200]
+  );
+  if (
+    calibrated.uframe[0] !== -90 ||
+    calibrated.uframe[1] !== 420 ||
+    calibrated.uframe[2] !== 200 ||
+    Math.abs((calibrated.rotZ ?? 0) - 30) >= 0.2
+  ) {
+    throw new Error(`Unexpected 3-point calibration result: ${JSON.stringify(calibrated)}`);
+  }
+
+  if (
+    inferToolFromName("tPen") !== "pen" ||
+    inferToolFromName("tPisak") !== "pen" ||
+    inferToolFromName("tGripper") !== "gripper" ||
+    inferToolFromName("tChwytak") !== "gripper" ||
+    inferToolFromName("tool0") !== null
+  ) {
+    throw new Error("Unexpected inferToolFromName mapping");
+  }
+
+  const res = compile(
+    `MODULE MainModule
+      PROC main()
+        MoveL p1, v200, z10, tPen\\WObj:=wobj1;
+        MoveC p1, p2, v100, fine, tGripper\\WObj:=wobj1;
+      ENDPROC
+    ENDMODULE`,
+    targets
+  );
+  if (res.error) {
+    throw new Error(`Expected valid MoveL/MoveC with \\WObj switch, got error: ${res.error}`);
+  }
+  const moveCmds = res.commands.filter((c) => c.type === "move");
+  if (
+    moveCmds.length !== 2 ||
+    moveCmds[0].tool !== "tPen" ||
+    moveCmds[0].wobj !== "wobj1" ||
+    moveCmds[1].tool !== "tGripper" ||
+    moveCmds[1].wobj !== "wobj1"
+  ) {
+    throw new Error(`Unexpected parsed tool/wobj metadata: ${JSON.stringify(moveCmds)}`);
   }
 });
 

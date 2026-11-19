@@ -41,10 +41,10 @@ export const rapidDocEntries: RapidDocEntry[] = [
   {
     category: "Data & Types",
     title: "VAR / PERS / CONST",
-    signature: "VAR|PERS|CONST <type> name [:= value];",
+    signature: "[LOCAL | TASK] VAR|PERS|CONST <type> name [:= value];",
     description:
-      "Declares num, dnum, bool, string, pos, orient, robtarget, speeddata, or 1-based arrays ({size}).",
-    snippet: "VAR num nLayer := 1;\nCONST robtarget pSafe := [[0,490,530],[1,0,0,0],[0,0,0,0],[9E9,9E9,9E9,9E9,9E9,9E9]];",
+      "Declares num, dnum, bool, string, pos, orient, robtarget, wobjdata, tooldata, speeddata, clock, or 1-based arrays ({size}).",
+    snippet: "VAR num nLayer := 1;\nTASK PERS wobjdata wobjTable := [FALSE,TRUE,\"\",[[0,400,200],[0.70710678,0,0,0.70710678]],[[0,0,0],[1,0,0,0]]];",
   },
   {
     category: "Data & Types",
@@ -170,11 +170,35 @@ export const rapidDocEntries: RapidDocEntry[] = [
     snippet: "MoveL Offs(pGripPick, 0, 0, 80), v200, z10, tGripper;",
   },
   {
+    category: "Motion",
+    title: "ConfJ / ConfL / AccSet / VelSet",
+    signature: "ConfJ|ConfL \\On|\\Off; | AccSet acc, ramp; | VelSet overridePct, maxSpeed;",
+    description:
+      "Configures controller motion parameters. VelSet scales linear/joint TCP speed percentage (1..100%) and caps max mm/s velocity.",
+    snippet: "ConfL \\Off;\nAccSet 60, 60;\nVelSet 50, 300;\nMoveL pWork, v400, fine, tPen \\WObj:=wobj1;",
+  },
+  {
     category: "Math & HMI",
     title: "TPWrite / TPErase",
     signature: "TPWrite expr [\\Num:=n] [\\Bool:=b] [\\Pos:=p];  |  TPErase;",
     description: "Prints text and formatted values to the Console or clears console output.",
     snippet: "TPWrite \"Z=\" \\Num:=Round(CRobT().trans.z, 1);",
+  },
+  {
+    category: "Math & HMI",
+    title: "TPReadNum / TPReadFK",
+    signature: "TPReadNum var, prompt;  |  TPReadFK var, prompt, fk1, fk2, fk3, fk4, fk5;",
+    description:
+      "Prompts the operator via a FlexPendant dialog to enter a number or press a function key (1..5; use stEmpty for blank keys).",
+    snippet: "TPReadFK nChoice, \"Choose mode\", \"Metal\", \"Plastic\", stEmpty, stEmpty, stEmpty;\nTPReadNum nCount, \"Batch count?\";",
+  },
+  {
+    category: "Math & HMI",
+    title: "Clock (ClkReset / ClkStart / ClkStop / ClkRead)",
+    signature: "VAR clock clk1; ClkReset clk1; ClkStart clk1; ClkStop clk1; ClkRead(clk1)",
+    description:
+      "Measures elapsed cycle or sensor dwell time in seconds.",
+    snippet: "VAR clock tDwell;\nClkReset tDwell;\nClkStart tDwell;\nWaitTime 1.5;\nClkStop tDwell;\nTPWrite \"t=\" \\Num:=ClkRead(tDwell);",
   },
   {
     category: "Math & HMI",

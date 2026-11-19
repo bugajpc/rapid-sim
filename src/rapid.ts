@@ -1,4 +1,12 @@
-import type { BlockItem, SensorItem, StationConfig } from "./robotConfig";
+import type {
+  BlockItem,
+  CustomSignalDef,
+  ExtraStationItem,
+  ObstacleItem,
+  SensorItem,
+  StationConfig,
+  WorkObjectDef,
+} from "./robotConfig";
 
 export type SignalMap = Record<string, boolean>;
 export type ToolKind = "pen" | "gripper";
@@ -16,6 +24,11 @@ export type StudentProject = {
   tablePosition?: [number, number];
   blocks?: BlockItem[];
   sensors?: SensorItem[];
+  customSignals?: CustomSignalDef[];
+  obstacles?: ObstacleItem[];
+  extraStations?: ExtraStationItem[];
+  workObjects?: Record<string, WorkObjectDef>;
+  sceneLocked?: boolean;
   tcp?: [number, number, number];
   tcpPitch?: number;
   station?: StationConfig;
@@ -49,6 +62,8 @@ export type EvaluationContext = {
   outputs?: Record<string, boolean>;
   currentTcp?: [number, number, number];
   functions?: Record<string, CompiledFunctionDef>;
+  nowMs?: number;
+  speedScale?: number;
 };
 
 export type Command =
@@ -105,7 +120,12 @@ export type Command =
   | { type: "jump"; targetIndex: number; line: number }
   | { type: "jumpIfFalse"; expr: string; targetIndex: number; line: number }
   | { type: "tpErase"; line: number }
-  | { type: "stop"; exitProgram?: boolean; line: number };
+  | { type: "stop"; exitProgram?: boolean; line: number }
+  | { type: "noop"; label: string; line: number }
+  | { type: "velSet"; overrideExpr: string; maxExpr: string; line: number }
+  | { type: "clockOp"; op: "reset" | "start" | "stop"; variable: string; line: number }
+  | { type: "tpReadNum"; variable: string; promptExpr: string; line: number }
+  | { type: "tpReadFK"; variable: string; promptExpr: string; buttonsExpr: string[]; line: number };
 
 export const targets: Record<string, [number, number, number]> = {
   // Coordinates in millimetres (robot base origin [0, 0, 0]).
@@ -182,6 +202,48 @@ export function extractPosFromValue(val: any): [number, number, number] | null {
 
 export function makeRobtargetFromPos(pos: [number, number, number]): any[] {
   return [[pos[0], pos[1], pos[2]], [1, 0, 0, 0], [0, 0, 0, 0], [9e9, 9e9, 9e9, 9e9, 9e9, 9e9]];
+}
+
+const quatToYawDeg = (q: any): number => {
+  if (!Array.isArray(q) || q.length < 4) return 0;
+  const q1 = Number(q[0]) || 0;
+  const q2 = Number(q[1]) || 0;
+  const q3 = Number(q[2]) || 0;
+  const q4 = Number(q[3]) || 0;
+  const siny = 2 * (q1 * q4 + q2 * q3);
+  const cosy = 1 - 2 * (q3 * q3 + q4 * q4);
+  return (Math.atan2(siny, cosy) * 180) / Math.PI;
+};
+
+export function extractWorkObjectFromValue(val: any): WorkObjectDef | null {
+  if (!Array.isArray(val) || val.length < 4) return null;
+  const uframe = val[3];
+  if (!Array.isArray(uframe) || !Array.isArray(uframe[0]) || uframe[0].length < 3) return null;
+  const ux = Number(uframe[0][0]) || 0;
+  const uy = Number(uframe[0][1]) || 0;
+  const uz = Number(uframe[0][2]) || 0;
+  const uYaw = quatToYawDeg(uframe[1]);
+
+  let tx = ux;
+  let ty = uy;
+  let tz = uz;
+  let oYaw = 0;
+
+  const oframe = val[4];
+  if (Array.isArray(oframe) && Array.isArray(oframe[0]) && oframe[0].length >= 3) {
+    const ox = Number(oframe[0][0]) || 0;
+    const oy = Number(oframe[0][1]) || 0;
+    const oz = Number(oframe[0][2]) || 0;
+    const rad = (uYaw * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    tx += ox * cos - oy * sin;
+    ty += ox * sin + oy * cos;
+    tz += oz;
+    oYaw = quatToYawDeg(oframe[1]);
+  }
+
+  return { name: "", uframe: [tx, ty, tz], rotZ: uYaw + oYaw };
 }
 
 export function setVariableByPath(
@@ -678,7 +740,7 @@ export function evaluateExpression(expr: string, context: EvaluationContext): an
     if (token.type === "IDENT") {
       if (peek()?.value === "(") {
         const fnName = token.value.toUpperCase();
-        // Fast path for signal name arguments so DInput(diStart) avoids 0 lookup
+        // Fast path for signal / clock name arguments so identifiers don't resolve to 0
         if (fnName === "DINPUT" || fnName === "DOUTPUT") {
           consume("(");
           const argTok = peek();
@@ -690,6 +752,26 @@ export function evaluateExpression(expr: string, context: EvaluationContext): an
           return fnName === "DINPUT"
             ? resolveSignalValue(context.inputs, sigName)
             : resolveSignalValue(context.outputs, sigName);
+        }
+        if (fnName === "CLKREAD") {
+          consume("(");
+          const argTok = peek();
+          let clkName = "";
+          if (argTok && argTok.value !== ")") {
+            clkName = consume().value;
+          }
+          if (peek()?.value === ")") consume(")");
+          const clkVal = clkName ? context.variables?.[clkName.toLowerCase()] : undefined;
+          if (clkVal && typeof clkVal === "object" && clkVal.__rapidClock) {
+            const baseElapsed = Number(clkVal.elapsedSec) || 0;
+            if (clkVal.running) {
+              const now = context.nowMs ?? (typeof performance !== "undefined" ? performance.now() : Date.now());
+              const dt = Math.max(0, (now - (Number(clkVal.startedAtMs) || 0)) / 1000);
+              return baseElapsed + dt * (context.speedScale ?? 1);
+            }
+            return baseElapsed;
+          }
+          return 0;
         }
 
         const { values, rawNames, named } = parseCallArgs();
@@ -741,6 +823,9 @@ export function evaluateExpression(expr: string, context: EvaluationContext): an
       const lower = token.value.toLowerCase();
       if (context.variables && lower in context.variables) {
         return context.variables[lower];
+      }
+      if (lower === "stempty") {
+        return "";
       }
       if (context.inputs) {
         const inKey = Object.keys(context.inputs).find((k) => k.toLowerCase() === lower);
@@ -823,7 +908,7 @@ export function formatTPWrite(
 export function parseDeclaration(
   source: string
 ): { variables: Array<{ name: string; type: string; initialValue?: any }> } | null {
-  const match = source.match(/^(?:VAR|PERS|CONST|TASK)\s+([A-Za-z_]\w*)\s+(.+?);?$/i);
+  const match = source.match(/^(?:(?:LOCAL|TASK)\s+)*(?:VAR|PERS|CONST)\s+([A-Za-z_]\w*)\s+(.+?);?$/i);
   if (!match) return null;
   const typeName = match[1].toLowerCase();
   const defsStr = match[2];
@@ -867,7 +952,13 @@ export function parseDeclaration(
         else if (typeName === "pos") initialValue = [0, 0, 0];
         else if (typeName === "robtarget") initialValue = makeRobtargetFromPos([0, 0, 0]);
         else if (typeName === "speeddata") initialValue = [100, 500, 5000, 1000];
-        else initialValue = 0;
+        else if (typeName === "clock") {
+          initialValue = { __rapidClock: true, running: false, elapsedSec: 0, startedAtMs: 0 };
+        } else if (typeName === "wobjdata") {
+          initialValue = [false, true, "", [[0, 0, 0], [1, 0, 0, 0]], [[0, 0, 0], [1, 0, 0, 0]]];
+        } else if (typeName === "tooldata") {
+          initialValue = [true, [[0, 0, 0], [1, 0, 0, 0]], [0.5, [0, 0, 0], [1, 0, 0, 0], 0, 0, 0]];
+        } else initialValue = 0;
       }
       variables.push({ name, type: typeName, initialValue });
     }
@@ -1043,31 +1134,31 @@ function parseTargetExpr(
   isRelTool?: boolean;
 } | null {
   const trimmed = str.trim();
-  const offsMatch = trimmed.match(
-    /^(Offs|RelTool)\s*\(\s*([A-Za-z_]\w*(?:\(\))?)\s*,\s*([^,]+)\s*,\s*([^,]+)\s*,\s*(.+)\)$/i
-  );
-  if (offsMatch) {
-    const isRelTool = offsMatch[1].toLowerCase() === "reltool";
-    const rawTarget = offsMatch[2].replace(/\(\)$/, "");
-    const canonical =
-      rawTarget.toLowerCase() === "crobt"
-        ? "CRobT"
-        : findTargetKey(targetLibrary, rawTarget) ||
-          (knownTargetVars?.has(rawTarget.toLowerCase()) ? rawTarget : undefined);
-    if (!canonical) return null;
-    const exprX = offsMatch[3].trim();
-    const exprY = offsMatch[4].trim();
-    const exprZ = offsMatch[5].trim();
-    const dx = Number(evaluateExpression(exprX, { variables: {}, targetLibrary })) || 0;
-    const dy = Number(evaluateExpression(exprY, { variables: {}, targetLibrary })) || 0;
-    const rawDz = Number(evaluateExpression(exprZ, { variables: {}, targetLibrary })) || 0;
-    const dz = isRelTool && rawDz < 0 ? -rawDz : rawDz;
-    return {
-      target: canonical,
-      offset: [dx, dy, dz],
-      offsetExpr: [exprX, exprY, exprZ],
-      isRelTool,
-    };
+  const outerMatch = trimmed.match(/^(Offs|RelTool)\s*\(([\s\S]+)\)$/i);
+  if (outerMatch) {
+    const isRelTool = outerMatch[1].toLowerCase() === "reltool";
+    const args = splitTopLevelArgs(outerMatch[2]);
+    if (args.length === 4) {
+      const innerParsed = parseTargetExpr(args[0], targetLibrary, knownTargetVars);
+      if (!innerParsed) return null;
+      const exprX = args[1].trim();
+      const exprY = args[2].trim();
+      const exprZ = args[3].trim();
+      const dx = Number(evaluateExpression(exprX, { variables: {}, targetLibrary })) || 0;
+      const dy = Number(evaluateExpression(exprY, { variables: {}, targetLibrary })) || 0;
+      const rawDz = Number(evaluateExpression(exprZ, { variables: {}, targetLibrary })) || 0;
+      const dz = isRelTool && rawDz < 0 ? -rawDz : rawDz;
+      const prevOff = innerParsed.offset || [0, 0, 0];
+      const prevExpr = innerParsed.offsetExpr;
+      return {
+        target: innerParsed.target,
+        offset: [prevOff[0] + dx, prevOff[1] + dy, prevOff[2] + dz],
+        offsetExpr: prevExpr
+          ? [`(${prevExpr[0]}) + (${exprX})`, `(${prevExpr[1]}) + (${exprY})`, `(${prevExpr[2]}) + (${exprZ})`]
+          : [exprX, exprY, exprZ],
+        isRelTool: isRelTool || innerParsed.isRelTool,
+      };
+    }
   }
 
   if (/^CRobT(?:\(\))?$/i.test(trimmed)) {
@@ -1220,6 +1311,8 @@ function compileProcBody(
       return null;
     }
 
+    const cleanToolArg = (raw?: string) => raw?.replace(/\\.*$/, "").trim() || undefined;
+
     if ((match = source.match(/^(MoveJ|MoveL)\s+(.+?)(?:\s*;|$)/i))) {
       const kind = match[1].toUpperCase() === "MOVEJ" ? "MoveJ" : "MoveL";
       const rest = match[2];
@@ -1244,7 +1337,7 @@ function compileProcBody(
         speed: parseSpeed(speedRaw),
         speedExpr: speedRaw,
         zone: parts[2]?.trim(),
-        tool: parts[3]?.trim(),
+        tool: cleanToolArg(parts[3]),
         wobj: wobjMatch?.[1],
         line,
       });
@@ -1283,16 +1376,27 @@ function compileProcBody(
         speed: parseSpeed(speedRaw),
         speedExpr: speedRaw,
         zone: parts[3]?.trim(),
-        tool: parts[4]?.trim(),
+        tool: cleanToolArg(parts[4]),
         wobj: wobjMatch?.[1],
         line,
       });
       return null;
     }
 
-    if ((match = source.match(/^MoveAbsJ\s+(\w+)/i))) {
-      const target = findTargetKey(mergedTargetLibrary, match[1]) || match[1];
-      commands.push({ type: "move", kind: "MoveAbsJ", target, line });
+    if ((match = source.match(/^MoveAbsJ\s+(.+?)(?:\s*;|$)/i))) {
+      const rest = match[1];
+      const wobjMatch = rest.match(/\\WObj\s*:=\s*(\w+)/i);
+      const parts = splitMotionArgs(rest);
+      const rawTargetStr = (parts[0] || "").replace(/\\.*$/, "").trim();
+      const target = findTargetKey(mergedTargetLibrary, rawTargetStr) || rawTargetStr;
+      commands.push({
+        type: "move",
+        kind: "MoveAbsJ",
+        target,
+        tool: cleanToolArg(parts[3]),
+        wobj: wobjMatch?.[1],
+        line,
+      });
       return null;
     }
 
@@ -1428,6 +1532,76 @@ function compileProcBody(
       return null;
     }
 
+    if ((match = source.match(/^(ConfJ|ConfL)(?:\s+\\?(?:On|Off))?\s*;?$/i))) {
+      commands.push({ type: "noop", label: source.replace(/;$/, ""), line });
+      return null;
+    }
+
+    if (/^AccSet\s+.+?;?$/i.test(source)) {
+      commands.push({ type: "noop", label: source.replace(/;$/, ""), line });
+      return null;
+    }
+
+    if ((match = source.match(/^VelSet\s+(.+?)\s*;?$/i))) {
+      const args = splitTopLevelArgs(match[1]);
+      if (args.length < 2) {
+        return { error: `Line ${line}: VelSet requires override and max speed arguments.`, errorLine: line };
+      }
+      commands.push({
+        type: "velSet",
+        overrideExpr: args[0].trim(),
+        maxExpr: args[1].trim(),
+        line,
+      });
+      return null;
+    }
+
+    if ((match = source.match(/^(ClkReset|ClkStart|ClkStop)\s+([A-Za-z_]\w*)\s*;?$/i))) {
+      const opWord = match[1].toLowerCase();
+      const op: "reset" | "start" | "stop" =
+        opWord === "clkreset" ? "reset" : opWord === "clkstart" ? "start" : "stop";
+      const varName = match[2];
+      const varKey = varName.toLowerCase();
+      if (!(varKey in initialVariables)) {
+        initialVariables[varKey] = { __rapidClock: true, running: false, elapsedSec: 0, startedAtMs: 0 };
+      }
+      commands.push({ type: "clockOp", op, variable: varName, line });
+      return null;
+    }
+
+    if ((match = source.match(/^TPReadNum\s+(.+?)\s*;?$/i))) {
+      const args = splitTopLevelArgs(match[1]).filter((a) => !a.trim().startsWith("\\"));
+      const varName = args[0]?.trim() || "";
+      if (args.length < 2 || !/^[A-Za-z_]\w*$/.test(varName)) {
+        return { error: `Line ${line}: Invalid TPReadNum syntax "${source.replace(/;$/, "")}".`, errorLine: line };
+      }
+      if (!(varName.toLowerCase() in initialVariables)) initialVariables[varName.toLowerCase()] = 0;
+      commands.push({
+        type: "tpReadNum",
+        variable: varName,
+        promptExpr: args[1].trim(),
+        line,
+      });
+      return null;
+    }
+
+    if ((match = source.match(/^TPReadFK\s+(.+?)\s*;?$/i))) {
+      const args = splitTopLevelArgs(match[1]).filter((a) => !a.trim().startsWith("\\"));
+      const varName = args[0]?.trim() || "";
+      if (args.length < 3 || !/^[A-Za-z_]\w*$/.test(varName)) {
+        return { error: `Line ${line}: Invalid TPReadFK syntax "${source.replace(/;$/, "")}".`, errorLine: line };
+      }
+      if (!(varName.toLowerCase() in initialVariables)) initialVariables[varName.toLowerCase()] = 0;
+      commands.push({
+        type: "tpReadFK",
+        variable: varName,
+        promptExpr: args[1].trim(),
+        buttonsExpr: args.slice(2, 7).map((s) => s.trim()),
+        line,
+      });
+      return null;
+    }
+
     if ((match = source.match(/^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*:=\s*([^;]+)\s*;?$/i))) {
       const varPath = match[1];
       const rootName = varPath.split(".")[0].toLowerCase();
@@ -1510,7 +1684,7 @@ function compileProcBody(
       }
       continue;
     }
-    if (/^(CONST|VAR|PERS|TASK)\b/i.test(source)) continue;
+    if (/^(?:LOCAL|TASK|CONST|VAR|PERS)\b/i.test(source)) continue;
 
     let match: RegExpMatchArray | null;
 
@@ -1543,7 +1717,7 @@ function compileProcBody(
         : [];
       const procBranch = procNames.length > 0 ? `|${procNames.join("|")}` : "";
       const compactRegex = new RegExp(
-        `^IF\\s+(.+?)\\s+((?:(?:Set|Reset|SetDO|ResetDO|InvertDO|PulseDO|Move[JLC]|MoveAbsJ|TPWrite|TPErase|Wait\\w*|Incr|Decr|Clear|Add|Stop|Return|Exit|Goto|CALL${procBranch})(?=\\s|\\(|;|$)(?!\\s*(?:AND|OR|XOR|THEN|=|<>|<|>|<=|>=|\\+|-|\\*|\\/))|[A-Za-z_]\\w*\\s*(?::=|\\(|;|$)).*)$`,
+        `^IF\\s+(.+?)\\s+((?:(?:Set|Reset|SetDO|ResetDO|InvertDO|PulseDO|Move[JLC]|MoveAbsJ|TPWrite|TPErase|TPRead(?:Num|FK)|VelSet|Conf[JL]|AccSet|Clk(?:Reset|Start|Stop)|Wait\\w*|Incr|Decr|Clear|Add|Stop|Return|Exit|Goto|CALL${procBranch})(?=\\s|\\(|;|$)(?!\\s*(?:AND|OR|XOR|THEN|=|<>|<|>|<=|>=|\\+|-|\\*|\\/))|[A-Za-z_]\\w*\\s*(?::=|\\(|;|$)).*)$`,
         "i"
       );
       if ((match = source.match(compactRegex))) {
@@ -1909,7 +2083,7 @@ export function compile(
         }
         continue;
       }
-      if (/^(CONST|VAR|PERS|TASK)\b/i.test(source)) continue;
+      if (/^(?:LOCAL|TASK|CONST|VAR|PERS)\b/i.test(source)) continue;
       return {
         commands: [],
         error: `Line ${lineNum}: Statement "${source.replace(/;$/, "")}" outside of a procedure.`,

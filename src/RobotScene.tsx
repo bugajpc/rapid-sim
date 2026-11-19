@@ -9,17 +9,24 @@ import {
   blockConfig,
   clampToReach,
   defaultStationConfig,
+  defaultTablePosition,
+  defaultWorkObjects,
   evaluateSensor,
-  getFloorZ,
-  getSensorSurfaceZ,
+  extraStationDims,
+  getBlockHeight,
+  getObstacleBoxes,
   robotGeometry,
   robotReach,
   sensorConfig,
   stationLayout,
   tableConfig,
   type BlockItem,
+  type BlockShape,
+  type ExtraStationItem,
+  type ObstacleItem,
   type SensorItem,
   type StationConfig,
+  type WorkObjectDef,
 } from "./robotConfig";
 
 export type CameraViewPreset = "iso" | "top" | "front";
@@ -46,6 +53,8 @@ type Props = {
   selectedBlockId: string | null;
   onSelectBlock: (id: string) => void;
   onMoveBlock: (id: string, position: [number, number, number]) => void;
+  onBlockDragStart?: (id: string) => void;
+  onBlockDragEnd?: (id: string) => void;
   onBlockContextMenu: (screenPosition: { x: number; y: number }, id: string) => void;
   onTargetContextMenu: (screenPosition: { x: number; y: number }, name: string) => void;
   sensors?: SensorItem[];
@@ -54,13 +63,33 @@ type Props = {
   onSelectSensor?: (id: string) => void;
   onMoveSensor?: (id: string, position: [number, number, number]) => void;
   onRotateSensor?: (id: string, rotationDeg: number) => void;
+  onSensorDragEnd?: (id: string) => void;
   onSensorContextMenu?: (screenPosition: { x: number; y: number }, id: string) => void;
+  obstacles?: ObstacleItem[];
+  selectedObstacleId?: string | null;
+  collidedObstacleId?: string | null;
+  onSelectObstacle?: (id: string) => void;
+  onMoveObstacle?: (id: string, position: [number, number, number]) => void;
+  onObstacleContextMenu?: (screenPosition: { x: number; y: number }, id: string) => void;
+  extraStations?: ExtraStationItem[];
+  selectedExtraStationId?: string | null;
+  onSelectExtraStation?: (id: string) => void;
+  onMoveExtraStation?: (id: string, position: [number, number]) => void;
+  onExtraStationDragEnd?: () => void;
+  onExtraStationContextMenu?: (screenPosition: { x: number; y: number }, id: string) => void;
+  sceneLocked?: boolean;
+  workObjects?: Record<string, WorkObjectDef>;
+  showWobjAxes?: boolean;
+  inkStrokes?: [number, number, number][][];
   showTable: boolean;
   tablePosition: [number, number];
   tableEditing: boolean;
   station?: StationConfig;
   onSelectTable: () => void;
   onMoveTable: (position: [number, number]) => void;
+  operatorInputs?: { s1: boolean; s2: boolean };
+  operatorOutputs?: { h1: boolean; h2: boolean };
+  onOperatorButton?: (signal: "diS1" | "diS2", pressed: boolean) => void;
   onClearSelection?: () => void;
   cameraCommand?: { view: CameraViewPreset; seq: number };
 };
@@ -971,7 +1000,7 @@ function PalletModule() {
   );
 }
 
-function GravityFeederModule() {
+function GravityFeederModule({ stockCount = 0 }: { stockCount?: number }) {
   const { localX, localY, width, depth, nestLocalX, nestLocalY, nestHeight } =
     stationLayout.feeder;
   const topY = tableConfig.topZ / 1000;
@@ -980,6 +1009,7 @@ function GravityFeederModule() {
   const nestRelX = (nestLocalX - localX) / 1000;
   const nestRelZ = -(nestLocalY - localY) / 1000;
   const nestH = nestHeight / 1000;
+  const visibleStock = Math.min(3, Math.max(0, Math.floor(stockCount)));
 
   return (
     <group position={[localX / 1000, topY, -localY / 1000]}>
@@ -1005,18 +1035,29 @@ function GravityFeederModule() {
           <meshStandardMaterial color="#334155" metalness={0.55} roughness={0.4} />
         </mesh>
       ))}
-      {/* Spare stock silhouettes stacked inside rear chute */}
-      {[0, 1].map((idx) => (
+      {/* Spare stock pieces stacked inside rear chute */}
+      {Array.from({ length: visibleStock }).map((_, idx) => (
         <mesh
           key={idx}
-          position={[0, 0.044 + idx * 0.011, 0.028 + idx * 0.026]}
+          position={[0, 0.042 + idx * 0.009, 0.024 + idx * 0.021]}
           rotation={[0.32, 0, 0]}
           castShadow
         >
-          <boxGeometry args={[0.048, 0.018, 0.022]} />
-          <meshStandardMaterial color={idx === 0 ? "#e2e8f0" : "#cbd5e1"} roughness={0.5} />
+          <boxGeometry args={[0.048, 0.017, 0.02]} />
+          <meshStandardMaterial color={idx % 2 === 0 ? "#e2e8f0" : "#cbd5e1"} roughness={0.5} />
         </mesh>
       ))}
+      {/* Stock counter label */}
+      <Text
+        position={[0, 0.06, 0.058]}
+        rotation={[-Math.PI / 4, 0, 0]}
+        fontSize={0.012}
+        color={stockCount > 0 ? "#fde68a" : "#94a3b8"}
+        outlineWidth={0.0015}
+        outlineColor="#0f172a"
+      >
+        {`Stock: ${stockCount}`}
+      </Text>
       {/* Pick nest pad (top at nestHeight) */}
       <mesh position={[nestRelX, nestH / 2, nestRelZ]} castShadow receiveShadow>
         <boxGeometry args={[0.066, nestH, 0.064]} />
@@ -1084,10 +1125,182 @@ function ScrapBinModule() {
   );
 }
 
+function OperatorPanelModule({
+  operatorInputs = { s1: false, s2: true },
+  operatorOutputs = { h1: false, h2: false },
+  onOperatorButton,
+}: {
+  operatorInputs?: { s1: boolean; s2: boolean };
+  operatorOutputs?: { h1: boolean; h2: boolean };
+  onOperatorButton?: (signal: "diS1" | "diS2", pressed: boolean) => void;
+}) {
+  const { localX, localY, width, depth, height } = stationLayout.operatorPanel;
+  const topY = tableConfig.topZ / 1000;
+  const wM = width / 1000;
+  const dM = depth / 1000;
+  const hM = height / 1000;
+
+  const s1Pressed = operatorInputs.s1;
+  const s2Pressed = !operatorInputs.s2;
+  const h1On = operatorOutputs.h1;
+  const h2On = operatorOutputs.h2;
+
+  return (
+    <group position={[localX / 1000, topY, -localY / 1000]}>
+      {/* Aluminum operator console box */}
+      <mesh position={[0, hM / 2, 0]} castShadow receiveShadow>
+        <boxGeometry args={[wM, hM, dM]} />
+        <meshStandardMaterial color="#1f2933" metalness={0.55} roughness={0.42} />
+      </mesh>
+      {/* Top faceplate */}
+      <mesh position={[0, hM + 0.001, 0]} receiveShadow>
+        <boxGeometry args={[wM - 0.006, 0.002, dM - 0.006]} />
+        <meshStandardMaterial color="#334155" metalness={0.45} roughness={0.38} />
+      </mesh>
+      {/* Yellow hazard trim strip along front edge */}
+      <mesh position={[0, hM - 0.003, dM / 2 + 0.0005]}>
+        <boxGeometry args={[wM, 0.005, 0.0015]} />
+        <meshStandardMaterial color="#eab308" roughness={0.4} />
+      </mesh>
+
+      {/* S1 Start (Green NO momentary) */}
+      <group position={[-0.036, hM + 0.002, 0.006]}>
+        <mesh position={[0, 0.002, 0]}>
+          <cylinderGeometry args={[0.0085, 0.009, 0.004, 20]} />
+          <meshStandardMaterial color="#0f172a" metalness={0.6} roughness={0.4} />
+        </mesh>
+        <mesh
+          position={[0, s1Pressed ? 0.0042 : 0.0065, 0]}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            onOperatorButton?.("diS1", true);
+          }}
+          onPointerUp={(e) => {
+            e.stopPropagation();
+            onOperatorButton?.("diS1", false);
+          }}
+          onPointerOut={() => {
+            if (s1Pressed) onOperatorButton?.("diS1", false);
+          }}
+          castShadow
+        >
+          <cylinderGeometry args={[0.0068, 0.0068, 0.005, 20]} />
+          <meshStandardMaterial
+            color="#22c55e"
+            emissive="#16a34a"
+            emissiveIntensity={s1Pressed ? 0.9 : 0.25}
+            roughness={0.3}
+          />
+        </mesh>
+        <Text
+          position={[0, 0.0015, -0.017]}
+          rotation={[-Math.PI / 2, 0, 0]}
+          fontSize={0.0075}
+          color="#e2e8f0"
+        >
+          S1
+        </Text>
+      </group>
+
+      {/* S2 Stop (Red NC momentary) */}
+      <group position={[-0.012, hM + 0.002, 0.006]}>
+        <mesh position={[0, 0.002, 0]}>
+          <cylinderGeometry args={[0.0085, 0.009, 0.004, 20]} />
+          <meshStandardMaterial color="#0f172a" metalness={0.6} roughness={0.4} />
+        </mesh>
+        <mesh
+          position={[0, s2Pressed ? 0.0042 : 0.0065, 0]}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            onOperatorButton?.("diS2", true);
+          }}
+          onPointerUp={(e) => {
+            e.stopPropagation();
+            onOperatorButton?.("diS2", false);
+          }}
+          onPointerOut={() => {
+            if (s2Pressed) onOperatorButton?.("diS2", false);
+          }}
+          castShadow
+        >
+          <cylinderGeometry args={[0.0068, 0.0068, 0.005, 20]} />
+          <meshStandardMaterial
+            color="#ef4444"
+            emissive="#dc2626"
+            emissiveIntensity={s2Pressed ? 0.9 : 0.25}
+            roughness={0.3}
+          />
+        </mesh>
+        <Text
+          position={[0, 0.0015, -0.017]}
+          rotation={[-Math.PI / 2, 0, 0]}
+          fontSize={0.0075}
+          color="#e2e8f0"
+        >
+          S2
+        </Text>
+      </group>
+
+      {/* H1 Green Lamp */}
+      <group position={[0.014, hM + 0.002, 0.006]}>
+        <mesh position={[0, 0.0018, 0]}>
+          <cylinderGeometry args={[0.0075, 0.008, 0.0036, 20]} />
+          <meshStandardMaterial color="#0f172a" metalness={0.6} roughness={0.4} />
+        </mesh>
+        <mesh position={[0, 0.0055, 0]}>
+          <sphereGeometry args={[0.0058, 16, 12]} />
+          <meshStandardMaterial
+            color={h1On ? "#4ade80" : "#14532d"}
+            emissive="#22c55e"
+            emissiveIntensity={h1On ? 1.6 : 0.05}
+            roughness={0.22}
+          />
+        </mesh>
+        <Text
+          position={[0, 0.0015, -0.017]}
+          rotation={[-Math.PI / 2, 0, 0]}
+          fontSize={0.0075}
+          color="#e2e8f0"
+        >
+          H1
+        </Text>
+      </group>
+
+      {/* H2 Red Lamp */}
+      <group position={[0.036, hM + 0.002, 0.006]}>
+        <mesh position={[0, 0.0018, 0]}>
+          <cylinderGeometry args={[0.0075, 0.008, 0.0036, 20]} />
+          <meshStandardMaterial color="#0f172a" metalness={0.6} roughness={0.4} />
+        </mesh>
+        <mesh position={[0, 0.0055, 0]}>
+          <sphereGeometry args={[0.0058, 16, 12]} />
+          <meshStandardMaterial
+            color={h2On ? "#f87171" : "#7f1d1d"}
+            emissive="#ef4444"
+            emissiveIntensity={h2On ? 1.6 : 0.05}
+            roughness={0.22}
+          />
+        </mesh>
+        <Text
+          position={[0, 0.0015, -0.017]}
+          rotation={[-Math.PI / 2, 0, 0]}
+          fontSize={0.0075}
+          color="#e2e8f0"
+        >
+          H2
+        </Text>
+      </group>
+    </group>
+  );
+}
+
 function TrainingTable({
   position,
   editing,
   station = defaultStationConfig,
+  operatorInputs,
+  operatorOutputs,
+  onOperatorButton,
   onSelect,
   onMove,
   onDragStart,
@@ -1096,6 +1309,9 @@ function TrainingTable({
   position: [number, number];
   editing: boolean;
   station?: StationConfig;
+  operatorInputs?: { s1: boolean; s2: boolean };
+  operatorOutputs?: { h1: boolean; h2: boolean };
+  onOperatorButton?: (signal: "diS1" | "diS2", pressed: boolean) => void;
   onSelect: () => void;
   onMove: (position: [number, number]) => void;
   onDragStart: () => void;
@@ -1204,8 +1420,17 @@ function TrainingTable({
           />
         )}
         {station.palletEnabled && <PalletModule />}
-        {station.feederEnabled && <GravityFeederModule />}
+        {station.feederEnabled && (
+          <GravityFeederModule stockCount={station.feederStock ?? 0} />
+        )}
         {station.scrapBinEnabled && <ScrapBinModule />}
+        {station.operatorPanelEnabled && (
+          <OperatorPanelModule
+            operatorInputs={operatorInputs}
+            operatorOutputs={operatorOutputs}
+            onOperatorButton={onOperatorButton}
+          />
+        )}
       </group>
       {editing && tableObject && (
         <TransformControls
@@ -1232,37 +1457,35 @@ function TrainingTable({
 }
 
 function Workpiece({
-  id,
   position,
   material = "plastic",
+  tone,
+  shape = "cube",
+  heightMm,
   color,
   held,
   editing,
+  sceneLocked = false,
   onSelect,
   onMove,
   onDragStart,
   onDragEnd,
   onContextMenu,
-  showTable,
-  tablePosition,
-  station = defaultStationConfig,
-  allBlocks = [],
 }: {
-  id: string;
   position: [number, number, number];
   material?: "metal" | "plastic";
+  tone?: "light" | "dark";
+  shape?: BlockShape;
+  heightMm?: number;
   color?: string;
   held: boolean;
   editing: boolean;
+  sceneLocked?: boolean;
   onSelect: () => void;
   onMove: (position: [number, number, number]) => void;
   onDragStart: () => void;
   onDragEnd: () => void;
   onContextMenu: (screenPosition: { x: number; y: number }) => void;
-  showTable: boolean;
-  tablePosition: [number, number];
-  station?: StationConfig;
-  allBlocks?: BlockItem[];
 }) {
   const [blockObject, setBlockObject] = useState<Group>();
   if (!position || !Array.isArray(position) || position.length < 3) {
@@ -1270,16 +1493,32 @@ function Workpiece({
   }
   const [x, y, z] = position.map((value) => value / 1000);
   const s = blockConfig.size / 1000;
+  const hMm = getBlockHeight({ heightMm });
+  const h = hMm / 1000;
   const isMetal = material === "metal";
+  const isCylinder = shape === "cylinder";
   const bodyColor = held
     ? "#67b7dc"
     : editing
     ? "#f0b64b"
     : color
     ? color
+    : tone === "light"
+    ? "#e2e8f0"
+    : tone === "dark"
+    ? "#1f2937"
     : isMetal
     ? "#cbd5e1"
     : "#3b82f6";
+  const capColor = editing
+    ? "#ffd479"
+    : tone === "light"
+    ? "#f8fafc"
+    : tone === "dark"
+    ? "#374151"
+    : isMetal
+    ? "#e2e8f0"
+    : "#60a5fa";
 
   return (
     <>
@@ -1292,39 +1531,72 @@ function Workpiece({
         }}
         onContextMenu={(event) => {
           event.stopPropagation();
+          event.nativeEvent.preventDefault();
           onContextMenu({ x: event.nativeEvent.clientX, y: event.nativeEvent.clientY });
         }}
       >
-        {/* Main 50x50x50mm precision block */}
-        <mesh castShadow receiveShadow>
-          <boxGeometry args={[s, s - 0.004, s]} />
-          <meshStandardMaterial
-            color={bodyColor}
-            roughness={isMetal ? 0.22 : 0.4}
-            metalness={isMetal ? 0.85 : 0.15}
-          />
-        </mesh>
-        {/* Machined top chamfer cap */}
-        <mesh position={[0, s / 2 - 0.0015, 0]} castShadow>
-          <boxGeometry args={[s * 0.86, 0.003, s * 0.86]} />
-          <meshStandardMaterial
-            color={editing ? "#ffd479" : isMetal ? "#e2e8f0" : "#60a5fa"}
-            roughness={isMetal ? 0.18 : 0.35}
-            metalness={isMetal ? 0.9 : 0.2}
-          />
-        </mesh>
-        {/* Subtle bottom chamfer base */}
-        <mesh position={[0, -(s / 2 - 0.0015), 0]}>
-          <boxGeometry args={[s * 0.9, 0.003, s * 0.9]} />
-          <meshStandardMaterial color="#1e2428" roughness={0.6} metalness={0.4} />
-        </mesh>
-        {/* Center alignment pin boss */}
-        <mesh position={[0, s / 2 + 0.0008, 0]}>
-          <cylinderGeometry args={[0.008, 0.008, 0.0018, 20]} />
-          <meshStandardMaterial color="#1f2529" roughness={0.45} metalness={0.6} />
-        </mesh>
+        {isCylinder ? (
+          <>
+            {/* Cylindrical workpiece (diameter 48mm, height hMm) */}
+            <mesh castShadow receiveShadow>
+              <cylinderGeometry args={[s * 0.48, s * 0.48, h - 0.004, 28]} />
+              <meshStandardMaterial
+                color={bodyColor}
+                roughness={isMetal ? 0.22 : 0.4}
+                metalness={isMetal ? 0.85 : 0.15}
+              />
+            </mesh>
+            <mesh position={[0, h / 2 - 0.0015, 0]} castShadow>
+              <cylinderGeometry args={[s * 0.42, s * 0.46, 0.003, 28]} />
+              <meshStandardMaterial
+                color={capColor}
+                roughness={isMetal ? 0.18 : 0.35}
+                metalness={isMetal ? 0.9 : 0.2}
+              />
+            </mesh>
+            <mesh position={[0, -(h / 2 - 0.0015), 0]}>
+              <cylinderGeometry args={[s * 0.46, s * 0.42, 0.003, 28]} />
+              <meshStandardMaterial color="#1e2428" roughness={0.6} metalness={0.4} />
+            </mesh>
+            <mesh position={[0, h / 2 + 0.0008, 0]}>
+              <cylinderGeometry args={[0.008, 0.008, 0.0018, 20]} />
+              <meshStandardMaterial color="#1f2529" roughness={0.45} metalness={0.6} />
+            </mesh>
+          </>
+        ) : (
+          <>
+            {/* Main 50x50xhMm precision block */}
+            <mesh castShadow receiveShadow>
+              <boxGeometry args={[s, h - 0.004, s]} />
+              <meshStandardMaterial
+                color={bodyColor}
+                roughness={isMetal ? 0.22 : 0.4}
+                metalness={isMetal ? 0.85 : 0.15}
+              />
+            </mesh>
+            {/* Machined top chamfer cap */}
+            <mesh position={[0, h / 2 - 0.0015, 0]} castShadow>
+              <boxGeometry args={[s * 0.86, 0.003, s * 0.86]} />
+              <meshStandardMaterial
+                color={capColor}
+                roughness={isMetal ? 0.18 : 0.35}
+                metalness={isMetal ? 0.9 : 0.2}
+              />
+            </mesh>
+            {/* Subtle bottom chamfer base */}
+            <mesh position={[0, -(h / 2 - 0.0015), 0]}>
+              <boxGeometry args={[s * 0.9, 0.003, s * 0.9]} />
+              <meshStandardMaterial color="#1e2428" roughness={0.6} metalness={0.4} />
+            </mesh>
+            {/* Center alignment pin boss */}
+            <mesh position={[0, h / 2 + 0.0008, 0]}>
+              <cylinderGeometry args={[0.008, 0.008, 0.0018, 20]} />
+              <meshStandardMaterial color="#1f2529" roughness={0.45} metalness={0.6} />
+            </mesh>
+          </>
+        )}
       </group>
-      {editing && !held && blockObject && (
+      {editing && !held && !sceneLocked && blockObject && (
         <TransformControls
           object={blockObject}
           mode="translate"
@@ -1334,7 +1606,7 @@ function Workpiece({
           onObjectChange={() => {
             const movedX = blockObject.position.x * 1000;
             const movedY = -blockObject.position.z * 1000;
-            const minZ = getFloorZ(movedX, movedY, showTable, tablePosition, allBlocks, id, station);
+            const minZ = hMm / 2;
             const rawZ = Math.max(minZ, blockObject.position.y * 1000);
             const constrained = clampToReach([movedX, movedY, rawZ]);
             const finalZ = Math.max(minZ, constrained[2]);
@@ -1352,9 +1624,6 @@ function WorkpieceSensor({
   triggered,
   editing,
   gizmoMode = "translate",
-  showTable,
-  tablePosition,
-  station,
   onSelect,
   onMove,
   onRotate,
@@ -1366,9 +1635,6 @@ function WorkpieceSensor({
   triggered: boolean;
   editing: boolean;
   gizmoMode?: "translate" | "rotate";
-  showTable: boolean;
-  tablePosition: [number, number];
-  station: StationConfig;
   onSelect: () => void;
   onMove: (position: [number, number, number]) => void;
   onRotate: (rotationDeg: number) => void;
@@ -1380,13 +1646,18 @@ function WorkpieceSensor({
   const [x, y, z] = sensor.position;
   const hM = sensorConfig.height / 1000;
   const rM = sensorConfig.radius / 1000;
-  const rotDeg = sensor.rotationDeg ?? 0;
+  const isVertical = sensor.orientation === "vertical";
+  const rotDeg = isVertical ? 0 : sensor.rotationDeg ?? 0;
   const rotY = -(rotDeg * Math.PI) / 180;
   const beamLenM = ((sensor.rangeMm ?? sensorConfig.defaultRangeMm) + 15) / 1000;
 
   const modeColor =
     sensor.mode === "detection"
       ? "#38bdf8"
+      : sensor.mode === "optical"
+      ? sensor.targetTone === "dark"
+        ? "#94a3b8"
+        : "#2dd4bf"
       : sensor.targetMaterial === "metal"
       ? "#f59e0b"
       : "#a855f7";
@@ -1394,9 +1665,14 @@ function WorkpieceSensor({
   const modeTag =
     sensor.mode === "detection"
       ? "DET"
+      : sensor.mode === "optical"
+      ? sensor.targetTone === "dark"
+        ? "OPT:D"
+        : "OPT:L"
       : sensor.targetMaterial === "metal"
       ? "MAT:M"
       : "MAT:P";
+  const effectiveGizmoMode = isVertical ? "translate" : gizmoMode;
 
   return (
     <>
@@ -1421,91 +1697,139 @@ function WorkpieceSensor({
           <boxGeometry args={[0.028, 0.006, 0.028]} />
           <meshStandardMaterial color="#334155" metalness={0.6} roughness={0.4} />
         </mesh>
-        {/* L-bracket riser */}
-        <mesh position={[0, -0.002, 0.004]} castShadow receiveShadow>
-          <boxGeometry args={[0.016, hM - 0.012, 0.01]} />
-          <meshStandardMaterial color="#475569" metalness={0.65} roughness={0.35} />
-        </mesh>
-        {/* Horizontal directional M18 barrel facing local -Z (0 deg = +Y world) */}
-        <mesh
-          position={[0, 0.006, -0.003]}
-          rotation={[Math.PI / 2, 0, 0]}
-          castShadow
-          receiveShadow
-        >
-          <cylinderGeometry args={[rM * 0.85, rM * 0.85, 0.03, 20]} />
-          <meshStandardMaterial
-            color={editing ? "#e2e8f0" : "#94a3b8"}
-            metalness={0.75}
-            roughness={0.28}
-          />
-        </mesh>
-        {/* Mode color collar */}
-        <mesh position={[0, 0.006, -0.012]} rotation={[Math.PI / 2, 0, 0]}>
-          <cylinderGeometry args={[rM * 0.92, rM * 0.92, 0.006, 20]} />
-          <meshStandardMaterial
-            color={modeColor}
-            emissive={modeColor}
-            emissiveIntensity={0.4}
-            roughness={0.3}
-          />
-        </mesh>
-        {/* Active sensing emitter lens on -Z front face */}
-        <mesh position={[0, 0.006, -0.019]} rotation={[Math.PI / 2, 0, 0]}>
-          <cylinderGeometry args={[rM * 0.72, rM * 0.82, 0.004, 20]} />
-          <meshStandardMaterial
-            color={ledColor}
-            emissive={triggered ? "#22c55e" : modeColor}
-            emissiveIntensity={triggered ? 1.0 : 0.35}
-            roughness={0.22}
-          />
-        </mesh>
-        {/* Top status LED */}
-        <mesh position={[0, 0.017, 0.004]}>
-          <sphereGeometry args={[0.004, 12, 12]} />
-          <meshStandardMaterial
-            color={ledColor}
-            emissive={triggered ? "#22c55e" : modeColor}
-            emissiveIntensity={triggered ? 1.0 : 0.25}
-          />
-        </mesh>
-        {/* Translucent directional sensing beam cone forward along -Z */}
-        <mesh
-          position={[0, 0.006, -0.018 - (beamLenM - 0.018) / 2]}
-          rotation={[-Math.PI / 2, 0, 0]}
-        >
-          <cylinderGeometry args={[0.022, 0.008, beamLenM - 0.018, 20]} />
-          <meshBasicMaterial
-            color={triggered ? "#22c55e" : modeColor}
-            transparent
-            opacity={triggered ? 0.28 : editing ? 0.2 : 0.1}
-            depthWrite={false}
-          />
-        </mesh>
+        {isVertical ? (
+          <>
+            {/* Upright vertical M18 barrel pointing straight up (+Y = RAPID +Z) */}
+            <mesh position={[0, 0.002, 0]} castShadow receiveShadow>
+              <cylinderGeometry args={[rM * 0.85, rM * 0.85, 0.032, 20]} />
+              <meshStandardMaterial
+                color={editing ? "#e2e8f0" : "#94a3b8"}
+                metalness={0.75}
+                roughness={0.28}
+              />
+            </mesh>
+            {/* Mode collar */}
+            <mesh position={[0, 0.012, 0]}>
+              <cylinderGeometry args={[rM * 0.92, rM * 0.92, 0.006, 20]} />
+              <meshStandardMaterial
+                color={modeColor}
+                emissive={modeColor}
+                emissiveIntensity={0.4}
+                roughness={0.3}
+              />
+            </mesh>
+            {/* Top active sensing face */}
+            <mesh position={[0, 0.019, 0]}>
+              <cylinderGeometry args={[rM * 0.72, rM * 0.82, 0.004, 20]} />
+              <meshStandardMaterial
+                color={ledColor}
+                emissive={triggered ? "#22c55e" : modeColor}
+                emissiveIntensity={triggered ? 1.0 : 0.35}
+                roughness={0.22}
+              />
+            </mesh>
+            {/* Vertical sensing beam upward */}
+            <mesh position={[0, 0.018 + (beamLenM - 0.018) / 2, 0]}>
+              <cylinderGeometry args={[0.022, 0.008, beamLenM - 0.018, 20]} />
+              <meshBasicMaterial
+                color={triggered ? "#22c55e" : modeColor}
+                transparent
+                opacity={triggered ? 0.28 : editing ? 0.2 : 0.1}
+                depthWrite={false}
+              />
+            </mesh>
+          </>
+        ) : (
+          <>
+            {/* L-bracket riser */}
+            <mesh position={[0, -0.002, 0.004]} castShadow receiveShadow>
+              <boxGeometry args={[0.016, hM - 0.012, 0.01]} />
+              <meshStandardMaterial color="#475569" metalness={0.65} roughness={0.35} />
+            </mesh>
+            {/* Horizontal directional M18 barrel facing local -Z (0 deg = +Y world) */}
+            <mesh
+              position={[0, 0.006, -0.003]}
+              rotation={[Math.PI / 2, 0, 0]}
+              castShadow
+              receiveShadow
+            >
+              <cylinderGeometry args={[rM * 0.85, rM * 0.85, 0.03, 20]} />
+              <meshStandardMaterial
+                color={editing ? "#e2e8f0" : "#94a3b8"}
+                metalness={0.75}
+                roughness={0.28}
+              />
+            </mesh>
+            {/* Mode color collar */}
+            <mesh position={[0, 0.006, -0.012]} rotation={[Math.PI / 2, 0, 0]}>
+              <cylinderGeometry args={[rM * 0.92, rM * 0.92, 0.006, 20]} />
+              <meshStandardMaterial
+                color={modeColor}
+                emissive={modeColor}
+                emissiveIntensity={0.4}
+                roughness={0.3}
+              />
+            </mesh>
+            {/* Active sensing emitter lens on -Z front face */}
+            <mesh position={[0, 0.006, -0.019]} rotation={[Math.PI / 2, 0, 0]}>
+              <cylinderGeometry args={[rM * 0.72, rM * 0.82, 0.004, 20]} />
+              <meshStandardMaterial
+                color={ledColor}
+                emissive={triggered ? "#22c55e" : modeColor}
+                emissiveIntensity={triggered ? 1.0 : 0.35}
+                roughness={0.22}
+              />
+            </mesh>
+            {/* Top status LED */}
+            <mesh position={[0, 0.017, 0.004]}>
+              <sphereGeometry args={[0.004, 12, 12]} />
+              <meshStandardMaterial
+                color={ledColor}
+                emissive={triggered ? "#22c55e" : modeColor}
+                emissiveIntensity={triggered ? 1.0 : 0.25}
+              />
+            </mesh>
+            {/* Translucent directional sensing beam cone forward along -Z */}
+            <mesh
+              position={[0, 0.006, -0.018 - (beamLenM - 0.018) / 2]}
+              rotation={[-Math.PI / 2, 0, 0]}
+            >
+              <cylinderGeometry args={[0.022, 0.008, beamLenM - 0.018, 20]} />
+              <meshBasicMaterial
+                color={triggered ? "#22c55e" : modeColor}
+                transparent
+                opacity={triggered ? 0.28 : editing ? 0.2 : 0.1}
+                depthWrite={false}
+              />
+            </mesh>
+          </>
+        )}
         {/* Floating sensor tag */}
-        <Billboard position={[0, hM / 2 + 0.026, 0]}>
+        <Billboard position={[0, hM / 2 + (isVertical ? 0.05 : 0.026), 0]}>
           <Text
             fontSize={0.016}
             color={triggered ? "#4ade80" : editing ? "#fef08a" : "#e2e8f0"}
             outlineWidth={0.002}
             outlineColor="#0b1116"
           >
-            {`${sensor.signalName} · ${modeTag} · ${Math.round(rotDeg)}°`}
+            {isVertical
+              ? `${sensor.signalName} · ${modeTag} · ↑Z`
+              : `${sensor.signalName} · ${modeTag} · ${Math.round(rotDeg)}°`}
           </Text>
         </Billboard>
       </group>
       {editing && sensorObject && (
         <TransformControls
           object={sensorObject}
-          mode={gizmoMode}
-          showX={gizmoMode === "translate"}
+          mode={effectiveGizmoMode}
+          showX={effectiveGizmoMode === "translate"}
           showY={true}
-          showZ={gizmoMode === "translate"}
+          showZ={effectiveGizmoMode === "translate"}
           size={0.55}
           onMouseDown={onDragStart}
           onMouseUp={onDragEnd}
           onObjectChange={() => {
-            if (gizmoMode === "rotate") {
+            if (effectiveGizmoMode === "rotate") {
               const rawDeg = (-sensorObject.rotation.y * 180) / Math.PI;
               const normalized = Math.round(((rawDeg % 360) + 360) % 360) % 360;
               sensorObject.rotation.set(0, -(normalized * Math.PI) / 180, 0);
@@ -1514,7 +1838,7 @@ function WorkpieceSensor({
             }
             const movedX = sensorObject.position.x * 1000;
             const movedY = -sensorObject.position.z * 1000;
-            const minZ = getSensorSurfaceZ(movedX, movedY, showTable, tablePosition, station);
+            const minZ = sensorConfig.height / 2;
             const rawZ = Math.max(minZ, sensorObject.position.y * 1000);
             const constrained = clampToReach([movedX, movedY, rawZ]);
             const finalZ = Math.max(minZ, constrained[2]);
@@ -1528,6 +1852,455 @@ function WorkpieceSensor({
         />
       )}
     </>
+  );
+}
+
+function ObstacleMesh({
+  obstacle,
+  tablePosition = defaultTablePosition,
+  editing,
+  collided,
+  sceneLocked = false,
+  onSelect,
+  onMove,
+  onDragStart,
+  onDragEnd,
+  onContextMenu,
+}: {
+  obstacle: ObstacleItem;
+  tablePosition?: [number, number];
+  editing: boolean;
+  collided: boolean;
+  sceneLocked?: boolean;
+  onSelect: () => void;
+  onMove: (position: [number, number, number]) => void;
+  onDragStart: () => void;
+  onDragEnd: () => void;
+  onContextMenu: (screenPosition: { x: number; y: number }) => void;
+}) {
+  const [groupObject, setGroupObject] = useState<Group>();
+  const [cx, cy, baseZ] = obstacle.position;
+  const [sx, sy, sz] = obstacle.size;
+  const boxes = getObstacleBoxes(obstacle);
+
+  const mainColor = collided ? "#ef4444" : editing ? "#facc15" : "#d97706";
+  const stripeColor = collided ? "#fca5a5" : "#eab308";
+
+  return (
+    <>
+      <group
+        ref={(node) => setGroupObject(node ?? undefined)}
+        position={[cx / 1000, baseZ / 1000, -cy / 1000]}
+        onClick={(event) => {
+          event.stopPropagation();
+          onSelect();
+        }}
+        onContextMenu={(event) => {
+          event.stopPropagation();
+          event.nativeEvent.preventDefault();
+          onContextMenu({ x: event.nativeEvent.clientX, y: event.nativeEvent.clientY });
+        }}
+      >
+        {boxes.map((b, idx) => {
+          const rx = ((b.minX + b.maxX) / 2 - cx) / 1000;
+          const ry = ((b.minZ + b.maxZ) / 2 - baseZ) / 1000;
+          const rz = -((b.minY + b.maxY) / 2 - cy) / 1000;
+          const bxM = (b.maxX - b.minX) / 1000;
+          const bzM = (b.maxZ - b.minZ) / 1000;
+          const byM = (b.maxY - b.minY) / 1000;
+          return (
+            <group key={idx} position={[rx, ry, rz]}>
+              <mesh castShadow receiveShadow>
+                <boxGeometry args={[bxM, bzM, byM]} />
+                <meshStandardMaterial
+                  color={mainColor}
+                  emissive={collided ? "#dc2626" : editing ? "#713f12" : "#000000"}
+                  emissiveIntensity={collided ? 1.2 : editing ? 0.35 : 0}
+                  metalness={0.45}
+                  roughness={0.38}
+                />
+              </mesh>
+              <mesh position={[0, bzM / 2 + 0.0006, 0]}>
+                <boxGeometry args={[bxM + 0.001, 0.0025, byM + 0.001]} />
+                <meshStandardMaterial
+                  color={stripeColor}
+                  emissive={collided ? "#ef4444" : "#000000"}
+                  emissiveIntensity={collided ? 0.8 : 0}
+                  roughness={0.35}
+                />
+              </mesh>
+            </group>
+          );
+        })}
+        <Billboard position={[0, sz / 1000 + 0.025, 0]}>
+          <Text
+            fontSize={0.017}
+            color={collided ? "#f87171" : editing ? "#fef08a" : "#fde68a"}
+            outlineWidth={0.002}
+            outlineColor="#0b1116"
+          >
+            {collided ? `${obstacle.label} · COLLISION!` : obstacle.label}
+          </Text>
+        </Billboard>
+      </group>
+      {editing && !sceneLocked && groupObject && (
+        <TransformControls
+          object={groupObject}
+          mode="translate"
+          showX
+          showY={false}
+          showZ
+          size={0.55}
+          onMouseDown={onDragStart}
+          onMouseUp={onDragEnd}
+          onObjectChange={() => {
+            const minX = tablePosition[0] - (tableConfig.width / 2 - sx / 2);
+            const maxX = tablePosition[0] + (tableConfig.width / 2 - sx / 2);
+            const minY = tablePosition[1] - (tableConfig.depth / 2 - sy / 2);
+            const maxY = tablePosition[1] + (tableConfig.depth / 2 - sy / 2);
+            const nextX = Math.max(minX, Math.min(maxX, Math.round(groupObject.position.x * 1000)));
+            const nextY = Math.max(minY, Math.min(maxY, Math.round(-groupObject.position.z * 1000)));
+            groupObject.position.set(nextX / 1000, baseZ / 1000, -nextY / 1000);
+            onMove([nextX, nextY, baseZ]);
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+function ExtraStationMesh({
+  item,
+  tablePosition = defaultTablePosition,
+  editing,
+  sceneLocked = false,
+  onSelect,
+  onMove,
+  onDragStart,
+  onDragEnd,
+  onContextMenu,
+}: {
+  item: ExtraStationItem;
+  tablePosition?: [number, number];
+  editing: boolean;
+  sceneLocked?: boolean;
+  onSelect: () => void;
+  onMove: (position: [number, number]) => void;
+  onDragStart: () => void;
+  onDragEnd: () => void;
+  onContextMenu: (screenPosition: { x: number; y: number }) => void;
+}) {
+  const [groupObject, setGroupObject] = useState<Group>();
+  const [x, y] = item.position;
+  const topY = tableConfig.topZ / 1000;
+  const dims = extraStationDims[item.kind];
+  const wM = dims.width / 1000;
+  const dM = dims.depth / 1000;
+
+  return (
+    <>
+      <group
+        ref={(node) => setGroupObject(node ?? undefined)}
+        position={[x / 1000, topY, -y / 1000]}
+        onClick={(event) => {
+          event.stopPropagation();
+          onSelect();
+        }}
+        onContextMenu={(event) => {
+          event.stopPropagation();
+          event.nativeEvent.preventDefault();
+          onContextMenu({ x: event.nativeEvent.clientX, y: event.nativeEvent.clientY });
+        }}
+      >
+        {item.kind === "bin" ? (
+          <>
+            {(() => {
+              const floorM = extraStationDims.bin.floorHeight / 1000;
+              const wallM = extraStationDims.bin.wallHeight / 1000;
+              const t = 0.006;
+              return (
+                <>
+                  <mesh position={[0, floorM / 2, 0]} castShadow receiveShadow>
+                    <boxGeometry args={[wM, floorM, dM]} />
+                    <meshStandardMaterial color="#1e293b" roughness={0.85} metalness={0.2} />
+                  </mesh>
+                  {[-1, 1].map((side) => (
+                    <mesh
+                      key={`fb-${side}`}
+                      position={[0, wallM / 2, (side * (dM - t)) / 2]}
+                      castShadow
+                      receiveShadow
+                    >
+                      <boxGeometry args={[wM, wallM, t]} />
+                      <meshStandardMaterial
+                        color={editing ? "#2dd4bf" : "#0f766e"}
+                        metalness={0.3}
+                        roughness={0.45}
+                      />
+                    </mesh>
+                  ))}
+                  {[-1, 1].map((side) => (
+                    <mesh
+                      key={`lr-${side}`}
+                      position={[(side * (wM - t)) / 2, wallM / 2, 0]}
+                      castShadow
+                      receiveShadow
+                    >
+                      <boxGeometry args={[t, wallM, dM - t * 2]} />
+                      <meshStandardMaterial
+                        color={editing ? "#2dd4bf" : "#0f766e"}
+                        metalness={0.3}
+                        roughness={0.45}
+                      />
+                    </mesh>
+                  ))}
+                  {[-1, 1].map((side) => (
+                    <mesh
+                      key={`rim-${side}`}
+                      position={[0, wallM - 0.004, (side * (dM - t)) / 2 + side * 0.001]}
+                    >
+                      <boxGeometry args={[wM + 0.004, 0.007, t + 0.002]} />
+                      <meshStandardMaterial color="#14b8a6" roughness={0.35} />
+                    </mesh>
+                  ))}
+                  <Billboard position={[0, wallM + 0.025, 0]}>
+                    <Text
+                      fontSize={0.016}
+                      color={editing ? "#fef08a" : "#5eead4"}
+                      outlineWidth={0.002}
+                      outlineColor="#0b1116"
+                    >
+                      {item.label}
+                    </Text>
+                  </Billboard>
+                </>
+              );
+            })()}
+          </>
+        ) : (
+          <>
+            {(() => {
+              const { baseHeight, cols, rows, spacingX, spacingY } = extraStationDims.pallet;
+              const hM = baseHeight / 1000;
+              const ribH = 0.007;
+              return (
+                <>
+                  <mesh position={[0, hM / 2, 0]} castShadow receiveShadow>
+                    <boxGeometry args={[wM, hM, dM]} />
+                    <meshStandardMaterial color="#312e81" metalness={0.45} roughness={0.5} />
+                  </mesh>
+                  {[-1, 1].map((side) => (
+                    <mesh
+                      key={`fb-${side}`}
+                      position={[0, hM + ribH / 2, (side * (dM - 0.006)) / 2]}
+                      castShadow
+                      receiveShadow
+                    >
+                      <boxGeometry args={[wM, ribH, 0.006]} />
+                      <meshStandardMaterial
+                        color={editing ? "#818cf8" : "#4f46e5"}
+                        metalness={0.5}
+                        roughness={0.38}
+                      />
+                    </mesh>
+                  ))}
+                  {[-1, 1].map((side) => (
+                    <mesh
+                      key={`lr-${side}`}
+                      position={[(side * (wM - 0.006)) / 2, hM + ribH / 2, 0]}
+                      castShadow
+                      receiveShadow
+                    >
+                      <boxGeometry args={[0.006, ribH, dM - 0.012]} />
+                      <meshStandardMaterial
+                        color={editing ? "#818cf8" : "#4f46e5"}
+                        metalness={0.5}
+                        roughness={0.38}
+                      />
+                    </mesh>
+                  ))}
+                  {[-0.5, 0.5].map((cx) => (
+                    <mesh
+                      key={`col-${cx}`}
+                      position={[(cx * spacingX) / 1000, hM + ribH / 2, 0]}
+                      castShadow
+                    >
+                      <boxGeometry args={[0.0045, ribH, dM - 0.012]} />
+                      <meshStandardMaterial color="#818cf8" metalness={0.55} roughness={0.35} />
+                    </mesh>
+                  ))}
+                  <mesh position={[0, hM + ribH / 2, 0]} castShadow>
+                    <boxGeometry args={[wM - 0.012, ribH, 0.0045]} />
+                    <meshStandardMaterial color="#818cf8" metalness={0.55} roughness={0.35} />
+                  </mesh>
+                  {Array.from({ length: cols }).flatMap((_, c) =>
+                    Array.from({ length: rows }).map((__, r) => {
+                      const px = ((c - (cols - 1) / 2) * spacingX) / 1000;
+                      const pz = -((r - (rows - 1) / 2) * spacingY) / 1000;
+                      return (
+                        <mesh key={`${c}-${r}`} position={[px, hM + 0.0004, pz]}>
+                          <boxGeometry args={[0.038, 0.0008, 0.038]} />
+                          <meshStandardMaterial color="#1e1b4b" roughness={0.82} />
+                        </mesh>
+                      );
+                    })
+                  )}
+                  <Billboard position={[0, hM + 0.03, 0]}>
+                    <Text
+                      fontSize={0.016}
+                      color={editing ? "#fef08a" : "#c7d2fe"}
+                      outlineWidth={0.002}
+                      outlineColor="#0b1116"
+                    >
+                      {item.label}
+                    </Text>
+                  </Billboard>
+                </>
+              );
+            })()}
+          </>
+        )}
+      </group>
+      {editing && !sceneLocked && groupObject && (
+        <TransformControls
+          object={groupObject}
+          mode="translate"
+          showX
+          showY={false}
+          showZ
+          size={0.6}
+          onMouseDown={onDragStart}
+          onMouseUp={onDragEnd}
+          onObjectChange={() => {
+            const minX = tablePosition[0] - (tableConfig.width / 2 - dims.width / 2);
+            const maxX = tablePosition[0] + (tableConfig.width / 2 - dims.width / 2);
+            const minY = tablePosition[1] - (tableConfig.depth / 2 - dims.depth / 2);
+            const maxY = tablePosition[1] + (tableConfig.depth / 2 - dims.depth / 2);
+            const nextX = Math.max(minX, Math.min(maxX, Math.round(groupObject.position.x * 1000)));
+            const nextY = Math.max(minY, Math.min(maxY, Math.round(-groupObject.position.z * 1000)));
+            groupObject.position.set(nextX / 1000, topY, -nextY / 1000);
+            onMove([nextX, nextY]);
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+function DrawingSheetModule({ wobj }: { wobj: WorkObjectDef }) {
+  const { width, depth, thickness } = stationLayout.drawingSheet;
+  const wM = width / 1000;
+  const dM = depth / 1000;
+  const tM = thickness / 1000;
+  const [wx, wy, wz] = wobj.uframe;
+  const rotY = ((wobj.rotZ ?? 0) * Math.PI) / 180;
+  const colsX = Math.floor(width / 20);
+  const rowsY = Math.floor(depth / 20);
+
+  return (
+    <group position={[wx / 1000, wz / 1000, -wy / 1000]} rotation={[0, rotY, 0]}>
+      {/* Dark backing border */}
+      <mesh position={[wM / 2, tM * 0.35, -dM / 2]} receiveShadow>
+        <boxGeometry args={[wM + 0.006, tM * 0.7, dM + 0.006]} />
+        <meshStandardMaterial color="#64748b" roughness={0.65} />
+      </mesh>
+      {/* Matte off-white exam drawing paper sheet (origin at [0, 0] -> +X, -Z) */}
+      <mesh position={[wM / 2, tM / 2, -dM / 2]} receiveShadow>
+        <boxGeometry args={[wM, tM, dM]} />
+        <meshStandardMaterial color="#f8fafc" roughness={0.85} metalness={0.02} />
+      </mesh>
+      {/* Subtle 20mm grid lines */}
+      {Array.from({ length: colsX - 1 }).map((_, idx) => {
+        const gx = ((idx + 1) * 20) / 1000;
+        return (
+          <mesh key={`gx-${idx}`} position={[gx, tM + 0.0002, -dM / 2]}>
+            <boxGeometry args={[0.0006, 0.0002, dM]} />
+            <meshBasicMaterial color="#cbd5e1" />
+          </mesh>
+        );
+      })}
+      {Array.from({ length: rowsY - 1 }).map((_, idx) => {
+        const gz = -((idx + 1) * 20) / 1000;
+        return (
+          <mesh key={`gy-${idx}`} position={[wM / 2, tM + 0.0002, gz]}>
+            <boxGeometry args={[wM, 0.0002, 0.0006]} />
+            <meshBasicMaterial color="#cbd5e1" />
+          </mesh>
+        );
+      })}
+      {/* 4 corner masking-tape tabs */}
+      {[
+        [0.012, -0.004, 0.45],
+        [wM - 0.012, -0.004, -0.45],
+        [0.012, -dM + 0.004, -0.45],
+        [wM - 0.012, -dM + 0.004, 0.45],
+      ].map(([tx, tz, ry], idx) => (
+        <mesh key={`tape-${idx}`} position={[tx, tM + 0.0004, tz]} rotation={[0, ry, 0]}>
+          <boxGeometry args={[0.024, 0.0004, 0.009]} />
+          <meshStandardMaterial color="#fde68a" transparent opacity={0.8} roughness={0.5} />
+        </mesh>
+      ))}
+    </group>
+  );
+}
+
+function WorkObjectTriad({ wobj }: { wobj: WorkObjectDef }) {
+  const [wx, wy, wz] = wobj.uframe;
+  const rotY = ((wobj.rotZ ?? 0) * Math.PI) / 180;
+  const axisLen = 0.065;
+  const zLen = 0.05;
+
+  return (
+    <group position={[wx / 1000, wz / 1000 + 0.002, -wy / 1000]} rotation={[0, rotY, 0]}>
+      <mesh>
+        <sphereGeometry args={[0.0045, 14, 14]} />
+        <meshStandardMaterial color="#f8fafc" emissive="#e2e8f0" emissiveIntensity={0.4} />
+      </mesh>
+      {/* +X axis (Red) */}
+      <mesh position={[axisLen / 2, 0, 0]} rotation={[0, 0, -Math.PI / 2]}>
+        <cylinderGeometry args={[0.0018, 0.0018, axisLen, 10]} />
+        <meshStandardMaterial color="#ef4444" emissive="#dc2626" emissiveIntensity={0.4} />
+      </mesh>
+      <mesh position={[axisLen + 0.005, 0, 0]} rotation={[0, 0, -Math.PI / 2]}>
+        <coneGeometry args={[0.0045, 0.011, 12]} />
+        <meshStandardMaterial color="#ef4444" emissive="#dc2626" emissiveIntensity={0.4} />
+      </mesh>
+      <Billboard position={[axisLen + 0.018, 0.004, 0]}>
+        <Text fontSize={0.014} color="#fca5a5" outlineWidth={0.002} outlineColor="#0b1116">
+          X
+        </Text>
+      </Billboard>
+
+      {/* +Y RAPID axis = -Z Three.js (Green) */}
+      <mesh position={[0, 0, -axisLen / 2]} rotation={[Math.PI / 2, 0, 0]}>
+        <cylinderGeometry args={[0.0018, 0.0018, axisLen, 10]} />
+        <meshStandardMaterial color="#22c55e" emissive="#16a34a" emissiveIntensity={0.4} />
+      </mesh>
+      <mesh position={[0, 0, -(axisLen + 0.005)]} rotation={[-Math.PI / 2, 0, 0]}>
+        <coneGeometry args={[0.0045, 0.011, 12]} />
+        <meshStandardMaterial color="#22c55e" emissive="#16a34a" emissiveIntensity={0.4} />
+      </mesh>
+      <Billboard position={[0, 0.004, -(axisLen + 0.018)]}>
+        <Text fontSize={0.014} color="#86efac" outlineWidth={0.002} outlineColor="#0b1116">
+          Y
+        </Text>
+      </Billboard>
+
+      {/* +Z RAPID axis = +Y Three.js (Blue) */}
+      <mesh position={[0, zLen / 2, 0]}>
+        <cylinderGeometry args={[0.0018, 0.0018, zLen, 10]} />
+        <meshStandardMaterial color="#3b82f6" emissive="#2563eb" emissiveIntensity={0.4} />
+      </mesh>
+      <mesh position={[0, zLen + 0.005, 0]}>
+        <coneGeometry args={[0.0045, 0.011, 12]} />
+        <meshStandardMaterial color="#3b82f6" emissive="#2563eb" emissiveIntensity={0.4} />
+      </mesh>
+      <Billboard position={[0, zLen + 0.019, 0]}>
+        <Text fontSize={0.014} color="#93c5fd" outlineWidth={0.002} outlineColor="#0b1116">
+          {`${wobj.name} (${Math.round((wobj.rotZ ?? 0) * 10) / 10}°)`}
+        </Text>
+      </Billboard>
+    </group>
   );
 }
 
@@ -1553,6 +2326,8 @@ export function RobotScene({
   selectedBlockId,
   onSelectBlock,
   onMoveBlock,
+  onBlockDragStart,
+  onBlockDragEnd,
   onBlockContextMenu,
   onTargetContextMenu,
   sensors = [],
@@ -1561,19 +2336,48 @@ export function RobotScene({
   onSelectSensor,
   onMoveSensor,
   onRotateSensor,
+  onSensorDragEnd,
   onSensorContextMenu,
-  showTable,
+  obstacles = [],
+  selectedObstacleId,
+  collidedObstacleId,
+  onSelectObstacle,
+  onMoveObstacle,
+  onObstacleContextMenu,
+  extraStations = [],
+  selectedExtraStationId,
+  onSelectExtraStation,
+  onMoveExtraStation,
+  onExtraStationDragEnd,
+  onExtraStationContextMenu,
+  sceneLocked = false,
+  workObjects,
+  showWobjAxes = false,
+  inkStrokes = [],
+  showTable: _showTable,
   tablePosition,
   tableEditing,
   station = defaultStationConfig,
   onSelectTable,
   onMoveTable,
+  operatorInputs,
+  operatorOutputs,
+  onOperatorButton,
   onClearSelection,
   cameraCommand,
 }: Props) {
   const [isDragging, setIsDragging] = useState(false);
   const justDraggedRef = useRef(false);
   const dragClearTimerRef = useRef<number>();
+  const draggingItemRef = useRef<{ kind: "block" | "sensor" | "extraStation"; id: string } | null>(
+    null
+  );
+  const onBlockDragEndRef = useRef(onBlockDragEnd);
+  const onSensorDragEndRef = useRef(onSensorDragEnd);
+  const onExtraStationDragEndRef = useRef(onExtraStationDragEnd);
+  onBlockDragEndRef.current = onBlockDragEnd;
+  onSensorDragEndRef.current = onSensorDragEnd;
+  onExtraStationDragEndRef.current = onExtraStationDragEnd;
 
   const handleDragStart = () => {
     if (dragClearTimerRef.current) window.clearTimeout(dragClearTimerRef.current);
@@ -1582,12 +2386,39 @@ export function RobotScene({
     onDragStart();
   };
 
+  const handleBlockDragStart = (id: string) => {
+    draggingItemRef.current = { kind: "block", id };
+    handleDragStart();
+    onBlockDragStart?.(id);
+  };
+
+  const handleSensorDragStart = (id: string) => {
+    draggingItemRef.current = { kind: "sensor", id };
+    handleDragStart();
+  };
+
+  const handleExtraStationDragStart = (id: string) => {
+    draggingItemRef.current = { kind: "extraStation", id };
+    handleDragStart();
+  };
+
   const handleDragEnd = () => {
     setIsDragging(false);
     if (dragClearTimerRef.current) window.clearTimeout(dragClearTimerRef.current);
     dragClearTimerRef.current = window.setTimeout(() => {
       justDraggedRef.current = false;
     }, 90);
+    const dragged = draggingItemRef.current;
+    if (dragged) {
+      draggingItemRef.current = null;
+      if (dragged.kind === "block") {
+        onBlockDragEndRef.current?.(dragged.id);
+      } else if (dragged.kind === "sensor") {
+        onSensorDragEndRef.current?.(dragged.id);
+      } else if (dragged.kind === "extraStation") {
+        onExtraStationDragEndRef.current?.();
+      }
+    }
   };
 
   useEffect(() => {
@@ -1598,6 +2429,8 @@ export function RobotScene({
       if (dragClearTimerRef.current) window.clearTimeout(dragClearTimerRef.current);
     };
   }, []);
+
+  const activeWobj1 = workObjects?.wobj1 ?? defaultWorkObjects.wobj1;
 
   const inspectPoints = [
     ...(visibleTargets || [])
@@ -1673,13 +2506,50 @@ export function RobotScene({
 
       <TrainingTable
         position={tablePosition}
-        editing={tableEditing}
+        editing={tableEditing && !sceneLocked}
         station={station}
+        operatorInputs={operatorInputs}
+        operatorOutputs={operatorOutputs}
+        onOperatorButton={onOperatorButton}
         onSelect={onSelectTable}
         onMove={onMoveTable}
         onDragStart={handleDragStart}
         onDragEnd={handleDragEnd}
       />
+
+      {station.drawingSheetEnabled && <DrawingSheetModule wobj={activeWobj1} />}
+      {(station.drawingSheetEnabled || showWobjAxes) && <WorkObjectTriad wobj={activeWobj1} />}
+
+      {(extraStations || []).map((es) => (
+        <ExtraStationMesh
+          key={es.id}
+          item={es}
+          tablePosition={tablePosition}
+          editing={selectedExtraStationId === es.id && !sceneLocked}
+          sceneLocked={sceneLocked}
+          onSelect={() => onSelectExtraStation?.(es.id)}
+          onMove={(position) => onMoveExtraStation?.(es.id, position)}
+          onDragStart={() => handleExtraStationDragStart(es.id)}
+          onDragEnd={handleDragEnd}
+          onContextMenu={(screenPosition) => onExtraStationContextMenu?.(screenPosition, es.id)}
+        />
+      ))}
+
+      {(obstacles || []).map((obs) => (
+        <ObstacleMesh
+          key={obs.id}
+          obstacle={obs}
+          tablePosition={tablePosition}
+          editing={selectedObstacleId === obs.id && !sceneLocked}
+          collided={collidedObstacleId === obs.id}
+          sceneLocked={sceneLocked}
+          onSelect={() => onSelectObstacle?.(obs.id)}
+          onMove={(position) => onMoveObstacle?.(obs.id, position)}
+          onDragStart={handleDragStart}
+          onDragEnd={handleDragEnd}
+          onContextMenu={(screenPosition) => onObstacleContextMenu?.(screenPosition, obs.id)}
+        />
+      ))}
 
       <Robot
         tcp={tcp}
@@ -1698,21 +2568,20 @@ export function RobotScene({
       {(blocks || []).map((block) => (
         <Workpiece
           key={block.id}
-          id={block.id}
           position={block.position}
           material={block.material}
+          tone={block.tone}
+          shape={block.shape}
+          heightMm={block.heightMm}
           color={block.color}
           held={heldBlockId === block.id}
-          editing={selectedBlockId === block.id}
+          editing={selectedBlockId === block.id && !sceneLocked}
+          sceneLocked={sceneLocked}
           onSelect={() => onSelectBlock(block.id)}
           onMove={(position) => onMoveBlock(block.id, position)}
-          onDragStart={handleDragStart}
+          onDragStart={() => handleBlockDragStart(block.id)}
           onDragEnd={handleDragEnd}
           onContextMenu={(screenPosition) => onBlockContextMenu(screenPosition, block.id)}
-          showTable={showTable}
-          tablePosition={tablePosition}
-          station={station}
-          allBlocks={blocks}
         />
       ))}
 
@@ -1721,15 +2590,12 @@ export function RobotScene({
           key={sensor.id}
           sensor={sensor}
           triggered={evaluateSensor(sensor, blocks || [])}
-          editing={selectedSensorId === sensor.id}
+          editing={selectedSensorId === sensor.id && !sceneLocked}
           gizmoMode={sensorGizmoMode}
-          showTable={showTable}
-          tablePosition={tablePosition}
-          station={station}
           onSelect={() => onSelectSensor?.(sensor.id)}
           onMove={(position) => onMoveSensor?.(sensor.id, position)}
           onRotate={(deg) => onRotateSensor?.(sensor.id, deg)}
-          onDragStart={handleDragStart}
+          onDragStart={() => handleSensorDragStart(sensor.id)}
           onDragEnd={handleDragEnd}
           onContextMenu={(screenPosition) => onSensorContextMenu?.(screenPosition, sensor.id)}
         />
@@ -1752,15 +2618,28 @@ export function RobotScene({
           />
         ))}
 
+      {(inkStrokes || [])
+        .filter((stroke) => Array.isArray(stroke) && stroke.length > 1)
+        .map((stroke, idx) => (
+          <Line
+            key={`ink-${idx}`}
+            points={stroke.map(([x, y, z]) => [x / 1000, (z + 2.2) / 1000, -y / 1000])}
+            color="#1d4ed8"
+            lineWidth={2.6}
+            transparent
+            opacity={0.96}
+          />
+        ))}
+
       {Array.isArray(trail) && trail.length > 1 && (
         <Line
           points={trail
             .filter((p) => p && Array.isArray(p) && p.length === 3)
             .map(([x, y, z]) => [x / 1000, z / 1000, -y / 1000])}
           color="#e3a13c"
-          lineWidth={1.8}
+          lineWidth={station.drawingSheetEnabled ? 1.1 : 1.8}
           transparent
-          opacity={0.9}
+          opacity={station.drawingSheetEnabled ? 0.32 : 0.9}
         />
       )}
 

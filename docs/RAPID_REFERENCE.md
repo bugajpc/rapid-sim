@@ -55,12 +55,16 @@ ENDFUNC
 | `VAR` | Mutable variable | `VAR num i := 0;` |
 | `PERS` | Persistent variable | `PERS bool bAuto := TRUE;` |
 | `CONST` | Constant | `CONST num nPitch := 50;` |
+| `VAR` / `LOCAL` / `TASK` | Declaration modifier | `TASK PERS wobjdata wobj1 := ...;` / `LOCAL VAR num i;` |
 | `num` / `dnum` | Integer or float | `VAR num nSpeed := 250.5;` |
 | `bool` | Logical `TRUE` / `FALSE` | `VAR bool bDone := FALSE;` |
-| `string` | Text literal | `VAR string sMsg := "Ready";` |
+| `string` | Text literal (`stEmpty` = `""`) | `VAR string sMsg := "Ready";` |
 | `pos` | `[X, Y, Z]` in mm | `VAR pos pOff := [10, 20, 0];` |
 | `orient` | Quaternion `[q1,q2,q3,q4]` | `CONST orient qDown := [1, 0, 0, 0];` |
 | `robtarget` | `[[x,y,z],[q1..q4],[conf],[ext]]` | `CONST robtarget pA := [[100,330,225],[1,0,0,0],[0,0,0,0],[9E9,9E9,9E9,9E9,9E9,9E9]];` |
+| `wobjdata` | Work object frame (`uframe` + quaternion `rotZ` + `oframe`) | `TASK PERS wobjdata wobjRot := [FALSE,TRUE,"",[[100,400,200],[0.70710678,0,0,0.70710678]],[[0,0,0],[1,0,0,0]]];` |
+| `tooldata` | Tool definition (`[robhold,[tframe],[tload]]`) | `PERS tooldata tCustom := [TRUE,[[0,0,150],[1,0,0,0]],[0.5,[0,0,50],[1,0,0,0],0,0,0]];` |
+| `clock` | Cycle/dwell timer | `VAR clock clkCycle;` |
 | `speeddata` | `[v_tcp, v_ori, v_leax, v_reax]` | `CONST speeddata vFast := [400, 500, 5000, 1000];` |
 | `zonedata` | Corner rounding zone | Predefined: `fine`, `z0`, `z1`, `z5`, `z10`, `z50`, `z100`, `z200` |
 | Arrays | 1-based `{index}` access | `VAR num arr{3} := [10, 20, 30];` (`arr{2}` = `20`) |
@@ -162,6 +166,9 @@ SafeStop:
 - `MoveL <toPoint>, <speed>, <zone>, <tool> [\WObj:=wobj];` — straight-line Cartesian TCP motion
 - `MoveC <cirPoint>, <toPoint>, <speed>, <zone>, <tool> [\WObj:=wobj];` — circular arc through `cirPoint` to `toPoint`
 - `MoveAbsJ <target>, <speed>, <zone>, <tool>;` — axis-targeted positioning
+- `ConfJ \On|\Off;` / `ConfL \On|\Off;` — joint/linear configuration control
+- `AccSet <acc>, <ramp>;` — acceleration profile setting
+- `VelSet <overridePct>, <maxSpeedMmS>;` — scales speed percentage (`1..100%`) and caps maximum TCP speed (`mm/s`)
 - `Offs(<point>, dx, dy, dz)` — offsets `<point>` along work object X/Y/Z in mm (usable inline in `Move*` or assigned to a variable)
 - `RelTool(<point>, dx, dy, dz)` — offsets relative to tool orientation
 - `CRobT()` — returns the current TCP position as a `robtarget`
@@ -172,8 +179,11 @@ SafeStop:
 
 - **Arithmetic & Logic**: `+`, `-`, `*`, `/`, `DIV`, `MOD`, `=`, `<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `XOR`, `NOT`
 - **Variable Helpers**: `Incr var [\Step:=n];`, `Decr var [\Step:=n];`, `Add var, expr;`, `Clear var;`
+- **Timers (`clock`)**: `ClkReset clk;`, `ClkStart clk;`, `ClkStop clk;`, `ClkRead(clk)` (elapsed seconds)
 - **Math Builtins (angles in degrees)**: `Abs(x)`, `Sqrt(x)`, `Pow(x, y)`, `Exp(x)`, `Round(x [, \Dec:=d])`, `Trunc(x [, \Dec:=d])`, `Sin(deg)`, `Cos(deg)`, `Tan(deg)`, `ASin(x)`, `ACos(x)`, `ATan(x)`, `ATan2(y, x)`, `Max(a, b)`, `Min(a, b)`
 - **String Builtins**: `StrLen(s)`, `NumToStr(n, dec)`
-- **Console (`TPWrite` / `TPErase`)**:
+- **Console & Operator Dialogs (`TPWrite` / `TPErase` / `TPReadNum` / `TPReadFK`)**:
   - `TPWrite "Value=" \Num:=x;` (also `\DNum:=`, `\Bool:=`, `\Pos:=`, `\Orient:=`)
   - `TPErase;`
+  - `TPReadNum var, "Prompt";` — prompts operator for a numeric input
+  - `TPReadFK var, "Prompt", "F1", "F2", stEmpty, stEmpty, stEmpty;` — prompts operator function keys (`1..5`)
