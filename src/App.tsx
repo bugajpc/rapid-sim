@@ -6,12 +6,15 @@ import { SceneDrawer, SelectionHud } from "./SceneFacade";
 import { moveCPosition } from "./motion";
 import {
   blankProjectCode,
+  cloneRapidValue,
   compile,
   evaluateExpression,
+  extractCodeSignalNames,
   extractCodeTargets,
   extractPosFromValue,
   extractWorkObjectFromValue,
   formatTPWrite,
+  parseDeclaration,
   setVariableByPath,
   targetNamesInCode,
   targets,
@@ -21,6 +24,7 @@ import {
   type SignalMap,
   type StudentProject,
   type ToolKind,
+  type VariableMetadata,
 } from "./rapid";
 import { rapidDocEntries } from "./rapidDocs";
 import {
@@ -183,58 +187,66 @@ function formatRapidVarValue(val: any, speedScale = 1): { type: string; formatte
 function extractSignalsFromCode(codeText: string): { inputs: SignalMap; outputs: SignalMap } {
   const inputMap: SignalMap = { ...initialInputs };
   const outputMap: SignalMap = { ...initialOutputs };
+  const extracted = extractCodeSignalNames(codeText);
 
-  for (const m of codeText.matchAll(/\bWaitDI\s+([A-Za-z_]\w*)/gi)) {
-    const name = m[1];
+  for (const name of extracted.inputs) {
     if (!Object.keys(inputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
       inputMap[name] = false;
     }
   }
-  for (const m of codeText.matchAll(/\bDInput\s*\(\s*([A-Za-z_]\w*)\s*\)/gi)) {
-    const name = m[1];
-    if (!Object.keys(inputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
-      inputMap[name] = false;
-    }
-  }
-  for (const m of codeText.matchAll(/\b(di[A-Za-z0-9_]+)\b/g)) {
-    const name = m[1];
-    if (!Object.keys(inputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
-      inputMap[name] = false;
-    }
-  }
-
-  for (const m of codeText.matchAll(/\b(do[A-Za-z0-9_]+)\b/g)) {
-    const name = m[1];
-    if (!Object.keys(outputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
-      outputMap[name] = false;
-    }
-  }
-  for (const m of codeText.matchAll(/\b(?:Set|Reset|SetDO|ResetDO|InvertDO)\s+([A-Za-z_]\w*)/gi)) {
-    const name = m[1];
-    if (!Object.keys(outputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
-      outputMap[name] = false;
-    }
-  }
-  for (const m of codeText.matchAll(/\bPulseDO\b[^;]*\b([A-Za-z_]\w*)\s*;/gi)) {
-    const name = m[1];
-    if (!Object.keys(outputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
-      outputMap[name] = false;
-    }
-  }
-  for (const m of codeText.matchAll(/\bWaitDO\s+([A-Za-z_]\w*)/gi)) {
-    const name = m[1];
-    if (!Object.keys(outputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
-      outputMap[name] = false;
-    }
-  }
-  for (const m of codeText.matchAll(/\bDOutput\s*\(\s*([A-Za-z_]\w*)\s*\)/gi)) {
-    const name = m[1];
+  for (const name of extracted.outputs) {
     if (!Object.keys(outputMap).some((k) => k.toLowerCase() === name.toLowerCase())) {
       outputMap[name] = false;
     }
   }
 
   return { inputs: inputMap, outputs: outputMap };
+}
+
+function reconcileSignalMap(
+  prev: SignalMap,
+  allowedEntries: Array<[string, boolean]>
+): { next: SignalMap; changed: boolean } {
+  const next: SignalMap = {};
+  const seenLower = new Set<string>();
+  const prevByLower = new Map<string, [string, boolean]>(
+    Object.entries(prev).map(([k, v]) => [k.toLowerCase(), [k, v]])
+  );
+
+  for (const [rawKey, defaultVal] of allowedEntries) {
+    const lower = rawKey.toLowerCase();
+    if (seenLower.has(lower)) continue;
+    seenLower.add(lower);
+    const existing = prevByLower.get(lower);
+    if (existing) {
+      next[existing[0]] = existing[1];
+    } else {
+      next[rawKey] = defaultVal;
+    }
+  }
+
+  const prevKeys = Object.keys(prev);
+  const nextKeys = Object.keys(next);
+  const changed =
+    prevKeys.length !== nextKeys.length ||
+    nextKeys.some((k) => !(k in prev) || prev[k] !== next[k]);
+  return { next, changed };
+}
+
+function serializePersValue(val: any, speedScale: number): any {
+  if (val && typeof val === "object" && !Array.isArray(val) && val.__rapidClock) {
+    const baseElapsed = Number(val.elapsedSec) || 0;
+    const elapsedSec = val.running
+      ? baseElapsed + Math.max(0, (performance.now() - (Number(val.startedAtMs) || 0)) / 1000) * speedScale
+      : baseElapsed;
+    return {
+      __rapidClock: true,
+      running: false,
+      elapsedSec,
+      startedAtMs: 0,
+    };
+  }
+  return cloneRapidValue(val);
 }
 
 export function App() {
@@ -255,6 +267,8 @@ export function App() {
   const [consoleOpen, setConsoleOpen] = useState(true);
   const [bottomTab, setBottomTab] = useState<"console" | "variables" | "signals">("console");
   const [variablesSnapshot, setVariablesSnapshot] = useState<Record<string, any>>({});
+  const [persVariablesSnapshot, setPersVariablesSnapshot] = useState<Record<string, any>>({});
+  const [variableMetaSnapshot, setVariableMetaSnapshot] = useState<Record<string, VariableMetadata>>({});
   const [tpPrompt, setTpPrompt] = useState<
     | { kind: "num"; variable: string; prompt: string; value: string }
     | { kind: "fk"; variable: string; prompt: string; buttons: Array<{ index: number; label: string }> }
@@ -417,6 +431,15 @@ export function App() {
   const redoStackRef = useRef<SceneSnapshot[]>([]);
   const runBaselineRef = useRef<{ scene: SceneSnapshot; outputs: SignalMap } | null>(null);
   const variablesRef = useRef<Record<string, any>>({});
+  const activeProjectIdRef = useRef<string | null>(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+  const persVariablesRef = useRef<Record<string, any>>({});
+  const activePersKeysRef = useRef<Set<string>>(new Set());
+  const runStartPersSnapshotRef = useRef<Record<string, string>>({});
+  const dirtyPersKeysRef = useRef<Set<string>>(new Set());
+  const variableMetaRef = useRef<Record<string, VariableMetadata>>({});
+  const persMetaRef = useRef<Record<string, VariableMetadata>>({});
+  const persFlushTimerRef = useRef<number | undefined>(undefined);
   const velSetRef = useRef<{ overridePct: number; maxSpeed: number }>({
     overridePct: 100,
     maxSpeed: 5000,
@@ -505,6 +528,85 @@ export function App() {
   const log = (message: string) =>
     setConsoleLines((items) => [...items.slice(-299), `> ${message}`]);
 
+  const flushPersToSavedProject = () => {
+    if (persFlushTimerRef.current !== undefined) {
+      window.clearTimeout(persFlushTimerRef.current);
+      persFlushTimerRef.current = undefined;
+    }
+    const targetId = activeProjectIdRef.current;
+    if (!targetId) return;
+    const snapshot = cloneRapidValue(persVariablesRef.current);
+    setSavedProjects((prev) => {
+      if (!prev.some((p) => p.id === targetId)) return prev;
+      const next = prev.map((p) => (p.id === targetId ? { ...p, persVariables: snapshot } : p));
+      try {
+        localStorage.setItem(projectsKey, JSON.stringify(next));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return next;
+    });
+  };
+
+  const commitPersVariables = (immediateFlush = false) => {
+    const speedScale = Math.max(0.2, speedOverrideRef.current / 100);
+    let changed = false;
+    for (const key of activePersKeysRef.current) {
+      if (!(key in variablesRef.current)) continue;
+      const serialized = serializePersValue(variablesRef.current[key], speedScale);
+      const json = JSON.stringify(serialized);
+      const shouldPersist =
+        dirtyPersKeysRef.current.has(key) ||
+        key in persVariablesRef.current ||
+        json !== runStartPersSnapshotRef.current[key];
+      if (!shouldPersist) continue;
+      if (!(key in persVariablesRef.current) || JSON.stringify(persVariablesRef.current[key]) !== json) {
+        persVariablesRef.current[key] = serialized;
+        changed = true;
+      }
+      if (variableMetaRef.current[key]) {
+        persMetaRef.current[key] = variableMetaRef.current[key];
+      }
+    }
+    if (changed) {
+      setPersVariablesSnapshot(cloneRapidValue(persVariablesRef.current));
+      setVariableMetaSnapshot({ ...persMetaRef.current, ...variableMetaRef.current });
+      if (activeProjectIdRef.current) {
+        if (immediateFlush) {
+          flushPersToSavedProject();
+        } else if (persFlushTimerRef.current === undefined) {
+          persFlushTimerRef.current = window.setTimeout(flushPersToSavedProject, 200);
+        }
+      }
+    } else if (immediateFlush && persFlushTimerRef.current !== undefined) {
+      flushPersToSavedProject();
+    }
+  };
+
+  const markVarWritten = (rawName?: string) => {
+    if (!rawName) return;
+    const rootKey = rawName.split(".")[0].trim().toLowerCase();
+    if (activePersKeysRef.current.has(rootKey)) {
+      dirtyPersKeysRef.current.add(rootKey);
+    }
+  };
+
+  const resetPersVariables = () => {
+    if (persFlushTimerRef.current !== undefined) {
+      window.clearTimeout(persFlushTimerRef.current);
+      persFlushTimerRef.current = undefined;
+    }
+    persVariablesRef.current = {};
+    dirtyPersKeysRef.current = new Set();
+    persMetaRef.current = {};
+    setPersVariablesSnapshot({});
+    setVariableMetaSnapshot({ ...variableMetaRef.current });
+    if (activeProjectIdRef.current) {
+      flushPersToSavedProject();
+    }
+    log("Persisted PERS variables cleared. They will re-initialize from declarations on the next run.");
+  };
+
   const syncVariablesSnapshot = () => {
     const visible: Record<string, any> = {};
     for (const [k, v] of Object.entries(variablesRef.current)) {
@@ -516,6 +618,7 @@ export function App() {
         : v;
     }
     setVariablesSnapshot(visible);
+    commitPersVariables(false);
   };
 
   const clearTimer = () => {
@@ -817,14 +920,16 @@ export function App() {
 
     const { inputs: codeInputs, outputs: codeOutputs } = extractSignalsFromCode(newCode);
     setInputs((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const [k, v] of Object.entries(codeInputs)) {
-        if (!Object.keys(next).some((existing) => existing.toLowerCase() === k.toLowerCase())) {
-          next[k] = v;
-          changed = true;
-        }
-      }
+      const allowedDI: Array<[string, boolean]> = [
+        ...Object.entries(codeInputs),
+        ...customSignalsRef.current
+          .filter((c) => c.kind === "DI")
+          .map((c) => [c.name, Boolean(c.defaultHigh)] as [string, boolean]),
+        ...sensorsRef.current.map(
+          (s) => [s.signalName, evaluateSensor(s, blocksRef.current)] as [string, boolean]
+        ),
+      ];
+      const { next, changed } = reconcileSignalMap(prev, allowedDI);
       if (changed) {
         inputsRef.current = next;
         return next;
@@ -832,14 +937,13 @@ export function App() {
       return prev;
     });
     setOutputs((prev) => {
-      let changed = false;
-      const next = { ...prev };
-      for (const [k, v] of Object.entries(codeOutputs)) {
-        if (!Object.keys(next).some((existing) => existing.toLowerCase() === k.toLowerCase())) {
-          next[k] = v;
-          changed = true;
-        }
-      }
+      const allowedDO: Array<[string, boolean]> = [
+        ...Object.entries(codeOutputs),
+        ...customSignalsRef.current
+          .filter((c) => c.kind === "DO")
+          .map((c) => [c.name, false] as [string, boolean]),
+      ];
+      const { next, changed } = reconcileSignalMap(prev, allowedDO);
       if (changed) {
         outputsRef.current = next;
         return next;
@@ -849,6 +953,7 @@ export function App() {
   };
 
   const reset = (codeOverride?: string) => {
+    commitPersVariables(true);
     clearTimer();
     clearPulseTimers();
     clearAllDropTimers();
@@ -931,13 +1036,29 @@ export function App() {
       sceneLockedRef.current = restoredLocked;
       setSceneLocked(restoredLocked);
 
-      const restoredOutputs: SignalMap = {
-        ...newOutputs,
-        ...baseline.outputs,
-        doGripper: false,
-        doConveyorRun: restoredStation.conveyorRunning,
-        doConveyorRev: restoredStation.conveyorDirection === -1,
-      };
+      const allowedOutputKeys = new Set(
+        [
+          ...Object.keys(newOutputs),
+          ...restoredCustom.filter((c) => c.kind === "DO").map((c) => c.name),
+        ].map((k) => k.toLowerCase())
+      );
+      let restoredOutputs: SignalMap = { ...newOutputs };
+      for (const [k, v] of Object.entries(baseline.outputs)) {
+        if (allowedOutputKeys.has(k.toLowerCase())) {
+          restoredOutputs = setSignalValue(restoredOutputs, k, v);
+        }
+      }
+      restoredOutputs = setSignalValue(restoredOutputs, "doGripper", false);
+      restoredOutputs = setSignalValue(
+        restoredOutputs,
+        "doConveyorRun",
+        restoredStation.conveyorRunning
+      );
+      restoredOutputs = setSignalValue(
+        restoredOutputs,
+        "doConveyorRev",
+        restoredStation.conveyorDirection === -1
+      );
       for (const c of restoredCustom) {
         if (c.kind === "DO" && !Object.keys(restoredOutputs).some((k) => k.toLowerCase() === c.name.toLowerCase())) {
           restoredOutputs[c.name] = false;
@@ -2457,6 +2578,7 @@ export function App() {
     }
 
     if (command.type === "clockOp") {
+      markVarWritten(command.variable);
       const clkKey = command.variable.toLowerCase();
       const prev = variablesRef.current[clkKey];
       const clk =
@@ -2589,6 +2711,7 @@ export function App() {
     }
 
     if (command.type === "increment") {
+      markVarWritten(command.variable);
       const varKey = command.variable.toLowerCase();
       const stepVal = command.stepExpr ? evaluateExpression(command.stepExpr, buildEvalContext()) : 1;
       const currentVal = typeof variablesRef.current[varKey] === "number" ? variablesRef.current[varKey] : 0;
@@ -2600,6 +2723,7 @@ export function App() {
     }
 
     if (command.type === "decrement") {
+      markVarWritten(command.variable);
       const varKey = command.variable.toLowerCase();
       const stepVal = command.stepExpr ? evaluateExpression(command.stepExpr, buildEvalContext()) : 1;
       const currentVal = typeof variablesRef.current[varKey] === "number" ? variablesRef.current[varKey] : 0;
@@ -2611,6 +2735,7 @@ export function App() {
     }
 
     if (command.type === "clear") {
+      markVarWritten(command.variable);
       variablesRef.current[command.variable.toLowerCase()] = 0;
       syncVariablesSnapshot();
       log(`Clear ${command.variable}`);
@@ -2619,6 +2744,7 @@ export function App() {
     }
 
     if (command.type === "assign") {
+      markVarWritten(command.variable);
       const val = evaluateExpression(command.expr, buildEvalContext());
       setVariableByPath(variablesRef.current, command.variable, val, targetPositionsRef.current);
       syncVariablesSnapshot();
@@ -2627,6 +2753,7 @@ export function App() {
     }
 
     if (command.type === "add") {
+      markVarWritten(command.variable);
       const varKey = command.variable.toLowerCase();
       const val = evaluateExpression(command.expr, buildEvalContext());
       const currentVal = typeof variablesRef.current[varKey] === "number" ? variablesRef.current[varKey] : 0;
@@ -2638,6 +2765,7 @@ export function App() {
 
     if (command.type === "stop") {
       syncVariablesSnapshot();
+      commitPersVariables(true);
       if (command.exitProgram) {
         setStatus("Completed");
         setActiveLine(undefined);
@@ -2652,7 +2780,10 @@ export function App() {
     }
 
     const startMaxTimeout = (maxTimeExpr?: string, timeFlagVar?: string, label?: string) => {
-      if (timeFlagVar) variablesRef.current[timeFlagVar.toLowerCase()] = false;
+      if (timeFlagVar) {
+        markVarWritten(timeFlagVar);
+        variablesRef.current[timeFlagVar.toLowerCase()] = false;
+      }
       if (!maxTimeExpr) return;
       const secs = Math.max(0.04, Number(evaluateExpression(maxTimeExpr, buildEvalContext())) || 0);
       const waitMs = Math.max(40, (secs * 1000) / Math.max(0.2, speedOverrideRef.current / 100));
@@ -2663,7 +2794,11 @@ export function App() {
           window.clearInterval(waitPollTimerRef.current);
           waitPollTimerRef.current = undefined;
         }
-        if (timeFlagVar) variablesRef.current[timeFlagVar.toLowerCase()] = true;
+        if (timeFlagVar) {
+          markVarWritten(timeFlagVar);
+          variablesRef.current[timeFlagVar.toLowerCase()] = true;
+          syncVariablesSnapshot();
+        }
         setAwaiting(undefined);
         setStatus("Running");
         log(`${label || "Wait"} timed out (${secs}s). Resuming.`);
@@ -2684,7 +2819,10 @@ export function App() {
         inputsRef.current = setSignalValue(inputsRef.current, command.signal, false);
       }
       if (currentVal === command.value) {
-        if (command.timeFlagVar) variablesRef.current[command.timeFlagVar.toLowerCase()] = false;
+        if (command.timeFlagVar) {
+          markVarWritten(command.timeFlagVar);
+          variablesRef.current[command.timeFlagVar.toLowerCase()] = false;
+        }
         finishCmd(true);
         return;
       }
@@ -2697,7 +2835,10 @@ export function App() {
 
     if (command.type === "waitOutput") {
       if (getSignalValue(outputsRef.current, command.signal) === command.value) {
-        if (command.timeFlagVar) variablesRef.current[command.timeFlagVar.toLowerCase()] = false;
+        if (command.timeFlagVar) {
+          markVarWritten(command.timeFlagVar);
+          variablesRef.current[command.timeFlagVar.toLowerCase()] = false;
+        }
         finishCmd(true);
         return;
       }
@@ -2710,7 +2851,10 @@ export function App() {
 
     if (command.type === "waitUntil") {
       if (evaluateExpression(command.expr, buildEvalContext())) {
-        if (command.timeFlagVar) variablesRef.current[command.timeFlagVar.toLowerCase()] = false;
+        if (command.timeFlagVar) {
+          markVarWritten(command.timeFlagVar);
+          variablesRef.current[command.timeFlagVar.toLowerCase()] = false;
+        }
         finishCmd(true);
         return;
       }
@@ -2866,6 +3010,7 @@ export function App() {
             setStatus("Error");
             setEditorErrorMarker(command.line, `Collision with obstacle "${hit.label}"`);
             syncVariablesSnapshot();
+            commitPersVariables(true);
             log(
               `ERROR: Collision with obstacle "${hit.label}" (${hit.kind}) at line ${command.line} — TCP [${position
                 .map((v) => Math.round(v))
@@ -2908,6 +3053,7 @@ export function App() {
     const command = commands.current[pc.current++];
     if (!command) {
       syncVariablesSnapshot();
+      commitPersVariables(true);
       setStatus("Completed");
       setActiveLine(undefined);
       updateProgramPointer(undefined);
@@ -2919,7 +3065,9 @@ export function App() {
   };
 
   const prepareCompilation = () => {
-    const result = compile(code, targetPositionsRef.current);
+    const result = compile(code, targetPositionsRef.current, {
+      persistedVariables: persVariablesRef.current,
+    });
     if (result.error) {
       if (result.errorLine) setEditorErrorMarker(result.errorLine, result.error);
       setStatus("Error");
@@ -2936,7 +3084,86 @@ export function App() {
     compiledCodeRef.current = code;
     velSetRef.current = { overridePct: 100, maxSpeed: 5000 };
     setTpPrompt(null);
-    variablesRef.current = { ...(result.initialVariables ?? {}) };
+
+    const nextPersKeys = new Set(result.persVariables ?? []);
+    const nextMeta = result.variableMeta ?? {};
+    activePersKeysRef.current = nextPersKeys;
+    dirtyPersKeysRef.current = new Set();
+    variableMetaRef.current = nextMeta;
+    for (const key of nextPersKeys) {
+      if (nextMeta[key]) {
+        persMetaRef.current[key] = nextMeta[key];
+      }
+    }
+    setVariableMetaSnapshot({ ...persMetaRef.current, ...nextMeta });
+
+    variablesRef.current = cloneRapidValue(result.initialVariables ?? {});
+    const startSnap: Record<string, string> = {};
+    for (const key of nextPersKeys) {
+      if (key in variablesRef.current) {
+        startSnap[key] = JSON.stringify(serializePersValue(variablesRef.current[key], 1));
+        if (key in persVariablesRef.current) {
+          const meta = nextMeta[key];
+          if (meta && (meta.type === "robtarget" || meta.type === "pos")) {
+            const pos = extractPosFromValue(variablesRef.current[key]);
+            if (pos && meta.name in targetPositionsRef.current) {
+              targetPositionsRef.current = { ...targetPositionsRef.current, [meta.name]: pos };
+              setTargetPositions(targetPositionsRef.current);
+            }
+          }
+        }
+      }
+    }
+    runStartPersSnapshotRef.current = startSnap;
+
+    const compiledInputSignals: string[] = [];
+    const compiledOutputSignals: string[] = [];
+    for (const cmd of result.commands) {
+      if (cmd.type === "waitInput") compiledInputSignals.push(cmd.signal);
+      else if (
+        cmd.type === "output" ||
+        cmd.type === "invertOutput" ||
+        cmd.type === "pulse" ||
+        cmd.type === "waitOutput"
+      ) {
+        compiledOutputSignals.push(cmd.signal);
+      }
+    }
+    if (compiledInputSignals.length > 0) {
+      setInputs((prev) => {
+        let updated = prev;
+        let changed = false;
+        for (const sig of compiledInputSignals) {
+          if (getSignalValue(updated, sig) === undefined) {
+            updated = setSignalValue(updated, sig, false);
+            changed = true;
+          }
+        }
+        if (changed) {
+          inputsRef.current = updated;
+          return updated;
+        }
+        return prev;
+      });
+    }
+    if (compiledOutputSignals.length > 0) {
+      setOutputs((prev) => {
+        let updated = prev;
+        let changed = false;
+        for (const sig of compiledOutputSignals) {
+          if (getSignalValue(updated, sig) === undefined) {
+            updated = setSignalValue(updated, sig, false);
+            changed = true;
+          }
+        }
+        if (changed) {
+          outputsRef.current = updated;
+          return updated;
+        }
+        return prev;
+      });
+    }
+
     functionsRef.current = result.functions ?? {};
     syncVariablesSnapshot();
     pc.current = 0;
@@ -2985,6 +3212,7 @@ export function App() {
     cancelled.current = true;
     setAwaiting(undefined);
     syncVariablesSnapshot();
+    commitPersVariables(true);
     setStatus("Paused");
     log("Execution paused.");
   };
@@ -3010,6 +3238,7 @@ export function App() {
     const command = commands.current[pc.current++];
     if (!command) {
       syncVariablesSnapshot();
+      commitPersVariables(true);
       setStatus("Completed");
       setActiveLine(undefined);
       updateProgramPointer(undefined);
@@ -3045,6 +3274,7 @@ export function App() {
         waitPollTimerRef.current = undefined;
       }
       if (awaiting.timeFlagVar) {
+        markVarWritten(awaiting.timeFlagVar);
         variablesRef.current[awaiting.timeFlagVar.toLowerCase()] = false;
       }
       setAwaiting(undefined);
@@ -3237,6 +3467,7 @@ export function App() {
       sceneLocked: sceneLockedRef.current,
       tcp: tcpRef.current,
       tcpPitch: tcpPitchRef.current,
+      persVariables: cloneRapidValue(persVariablesRef.current),
     };
   };
 
@@ -3246,7 +3477,13 @@ export function App() {
   };
 
   const saveProject = () => {
+    if (persFlushTimerRef.current !== undefined) {
+      window.clearTimeout(persFlushTimerRef.current);
+      persFlushTimerRef.current = undefined;
+    }
+    commitPersVariables(false);
     const project = projectSnapshot();
+    activeProjectIdRef.current = project.id ?? null;
     setActiveProjectId(project.id ?? null);
     const next = [
       project,
@@ -3264,6 +3501,7 @@ export function App() {
     const next = savedProjects.filter((item) => item.id !== project.id);
     persistProjects(next);
     if (activeProjectId === project.id) {
+      activeProjectIdRef.current = null;
       setActiveProjectId(null);
     }
     log(`Deleted project: ${project.name}.`);
@@ -3272,6 +3510,38 @@ export function App() {
   const loadProject = (project: StudentProject) => {
     runBaselineRef.current = null;
     reset(project.code);
+    if (persFlushTimerRef.current !== undefined) {
+      window.clearTimeout(persFlushTimerRef.current);
+      persFlushTimerRef.current = undefined;
+    }
+    const loadedPers =
+      project.persVariables && typeof project.persVariables === "object"
+        ? cloneRapidValue(project.persVariables)
+        : {};
+    persVariablesRef.current = loadedPers;
+    activePersKeysRef.current = new Set();
+    dirtyPersKeysRef.current = new Set();
+    runStartPersSnapshotRef.current = {};
+    variableMetaRef.current = {};
+    const seededMeta: Record<string, VariableMetadata> = {};
+    for (const rawLine of project.code.split("\n")) {
+      const decl = parseDeclaration(rawLine.replace(/!.*$/, "").trim());
+      if (!decl) continue;
+      for (const v of decl.variables) {
+        if (v.storage === "PERS") {
+          seededMeta[v.name.toLowerCase()] = {
+            name: v.name,
+            type: v.type,
+            storage: v.storage,
+            isArray: v.isArray,
+          };
+        }
+      }
+    }
+    persMetaRef.current = seededMeta;
+    setPersVariablesSnapshot(cloneRapidValue(loadedPers));
+    setVariableMetaSnapshot(seededMeta);
+    activeProjectIdRef.current = project.id ?? null;
     const importedTargets = { ...targets, ...project.targets };
     targetPositionsRef.current = importedTargets;
     customTargetsRef.current = project.customTargets ?? [];
@@ -3393,6 +3663,19 @@ export function App() {
   };
 
   const newProject = () => {
+    if (persFlushTimerRef.current !== undefined) {
+      window.clearTimeout(persFlushTimerRef.current);
+      persFlushTimerRef.current = undefined;
+    }
+    activeProjectIdRef.current = null;
+    persVariablesRef.current = {};
+    activePersKeysRef.current = new Set();
+    dirtyPersKeysRef.current = new Set();
+    runStartPersSnapshotRef.current = {};
+    persMetaRef.current = {};
+    variableMetaRef.current = {};
+    setPersVariablesSnapshot({});
+    setVariableMetaSnapshot({});
     runBaselineRef.current = null;
     sensorsRef.current = [];
     setSensors([]);
@@ -4159,6 +4442,7 @@ export function App() {
     const parsed = Number(tpPrompt.value);
     if (tpPrompt.value.trim() === "" || Number.isNaN(parsed)) return;
     const varName = tpPrompt.variable;
+    markVarWritten(varName);
     variablesRef.current[varName.toLowerCase()] = parsed;
     syncVariablesSnapshot();
     setTpPrompt(null);
@@ -4175,6 +4459,7 @@ export function App() {
   const submitTpReadFK = (btnIndex: number, label: string) => {
     if (!tpPrompt || tpPrompt.kind !== "fk") return;
     const varName = tpPrompt.variable;
+    markVarWritten(varName);
     variablesRef.current[varName.toLowerCase()] = btnIndex;
     syncVariablesSnapshot();
     setTpPrompt(null);
@@ -4200,9 +4485,38 @@ export function App() {
     log("Operator prompt canceled; execution paused.");
   };
 
-  const visibleVariableEntries = Object.entries(variablesSnapshot).filter(
-    ([k]) => !k.startsWith("__")
-  );
+  const visibleVariableEntries = useMemo(() => {
+    const entries: Array<{
+      key: string;
+      name: string;
+      storage: "VAR" | "PERS" | "CONST";
+      value: any;
+    }> = [];
+    const seen = new Set<string>();
+    for (const [k, v] of Object.entries(variablesSnapshot)) {
+      if (k.startsWith("__")) continue;
+      seen.add(k);
+      const meta = variableMetaSnapshot[k];
+      entries.push({
+        key: k,
+        name: meta?.name ?? k,
+        storage: meta?.storage ?? (k in persVariablesSnapshot ? "PERS" : "VAR"),
+        value: v,
+      });
+    }
+    for (const [k, v] of Object.entries(persVariablesSnapshot)) {
+      if (k.startsWith("__") || seen.has(k)) continue;
+      const meta = variableMetaSnapshot[k];
+      entries.push({
+        key: k,
+        name: meta?.name ?? k,
+        storage: "PERS",
+        value: v,
+      });
+    }
+    return entries;
+  }, [variablesSnapshot, persVariablesSnapshot, variableMetaSnapshot]);
+  const storedPersCount = Object.keys(persVariablesSnapshot).length;
 
   return (
     <main style={mainStyle} className={isMobile ? "is-mobile" : isTablet ? "is-tablet" : "is-desktop"}>
@@ -5236,6 +5550,19 @@ export function App() {
 
             {bottomTab === "variables" && (
               <div className="variables-panel">
+                {storedPersCount > 0 && (
+                  <div className="variables-toolbar">
+                    <span>PERS stored: {storedPersCount}</span>
+                    <button
+                      type="button"
+                      className="pers-reset-btn"
+                      onClick={resetPersVariables}
+                      title="Clear persisted PERS variable values for this project"
+                    >
+                      Reset PERS
+                    </button>
+                  </div>
+                )}
                 {visibleVariableEntries.length === 0 ? (
                   <div className="empty-console">
                     No active variables. Run or Step a RAPID program to inspect VAR / PERS / CONST values.
@@ -5250,14 +5577,22 @@ export function App() {
                       </tr>
                     </thead>
                     <tbody>
-                      {visibleVariableEntries.map(([name, val]) => {
+                      {visibleVariableEntries.map((entry) => {
                         const info = formatRapidVarValue(
-                          val,
+                          entry.value,
                           Math.max(0.2, speedOverrideRef.current / 100)
                         );
                         return (
-                          <tr key={name}>
-                            <td className="var-name">{name}</td>
+                          <tr key={entry.key}>
+                            <td className="var-name">
+                              {entry.name}
+                              {entry.storage === "PERS" && (
+                                <span className="var-badge var-badge-pers">PERS</span>
+                              )}
+                              {entry.storage === "CONST" && (
+                                <span className="var-badge var-badge-const">CONST</span>
+                              )}
+                            </td>
                             <td className="var-type">{info.type}</td>
                             <td className="var-value">{info.formatted}</td>
                           </tr>

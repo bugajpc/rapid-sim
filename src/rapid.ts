@@ -10,6 +10,14 @@ import type {
 
 export type SignalMap = Record<string, boolean>;
 export type ToolKind = "pen" | "gripper";
+export type RapidStorageClass = "VAR" | "PERS" | "CONST";
+
+export type VariableMetadata = {
+  name: string;
+  type: string;
+  storage: RapidStorageClass;
+  isArray?: boolean;
+};
 
 export type StudentProject = {
   id?: string;
@@ -32,6 +40,7 @@ export type StudentProject = {
   tcp?: [number, number, number];
   tcpPitch?: number;
   station?: StationConfig;
+  persVariables?: Record<string, any>;
 };
 
 export type ExecutionStatus =
@@ -905,15 +914,237 @@ export function formatTPWrite(
   return baseText + paramTexts.join("");
 }
 
-export function parseDeclaration(
-  source: string
-): { variables: Array<{ name: string; type: string; initialValue?: any }> } | null {
-  const match = source.match(/^(?:(?:LOCAL|TASK)\s+)*(?:VAR|PERS|CONST)\s+([A-Za-z_]\w*)\s+(.+?);?$/i);
-  if (!match) return null;
-  const typeName = match[1].toLowerCase();
-  const defsStr = match[2];
+const RAPID_SIGNAL_KEYWORDS = new Set([
+  "THEN",
+  "ENDIF",
+  "ELSE",
+  "ELSEIF",
+  "ENDPROC",
+  "ENDFUNC",
+  "ENDMODULE",
+  "ENDWHILE",
+  "ENDFOR",
+  "ENDTEST",
+  "DO",
+  "TO",
+  "FROM",
+  "STEP",
+  "TRUE",
+  "FALSE",
+  "AND",
+  "OR",
+  "NOT",
+  "XOR",
+  "MOD",
+  "DIV",
+  "VAR",
+  "PERS",
+  "CONST",
+  "LOCAL",
+  "TASK",
+  "PROC",
+  "FUNC",
+  "MODULE",
+  "RETURN",
+  "EXIT",
+  "STOP",
+  "GOTO",
+  "CALL",
+  "IF",
+  "WHILE",
+  "FOR",
+  "TEST",
+  "CASE",
+  "DEFAULT",
+]);
 
-  const variables: Array<{ name: string; type: string; initialValue?: any }> = [];
+export function cloneRapidValue(val: any): any {
+  if (Array.isArray(val)) return val.map(cloneRapidValue);
+  if (val && typeof val === "object") {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(val)) {
+      out[k] = cloneRapidValue(v);
+    }
+    return out;
+  }
+  return val;
+}
+
+export function isCompatiblePersValue(
+  declaredType: string,
+  value: any,
+  isArray = false
+): boolean {
+  if (value === undefined || value === null) return false;
+  if (isArray) return Array.isArray(value);
+  switch (declaredType.toLowerCase()) {
+    case "num":
+    case "dnum":
+      return typeof value === "number" && Number.isFinite(value);
+    case "bool":
+      return typeof value === "boolean";
+    case "string":
+      return typeof value === "string";
+    case "pos":
+      return Array.isArray(value) && value.length >= 3 && typeof value[0] === "number";
+    case "orient":
+      return Array.isArray(value) && value.length >= 4 && typeof value[0] === "number";
+    case "robtarget":
+      return Array.isArray(value) && value.length >= 4 && Array.isArray(value[0]);
+    case "wobjdata":
+      return Array.isArray(value) && value.length >= 4 && typeof value[0] === "boolean";
+    case "tooldata":
+      return Array.isArray(value) && value.length >= 3 && typeof value[0] === "boolean";
+    case "speeddata":
+      return Array.isArray(value) && value.length >= 4 && typeof value[0] === "number";
+    case "clock":
+      return typeof value === "object" && !Array.isArray(value) && Boolean(value.__rapidClock);
+    default:
+      return true;
+  }
+}
+
+function getDefaultValueForType(typeName: string): any {
+  if (typeName === "num" || typeName === "dnum") return 0;
+  if (typeName === "bool") return false;
+  if (typeName === "string") return "";
+  if (typeName === "pos") return [0, 0, 0];
+  if (typeName === "robtarget") return makeRobtargetFromPos([0, 0, 0]);
+  if (typeName === "speeddata") return [100, 500, 5000, 1000];
+  if (typeName === "clock") {
+    return { __rapidClock: true, running: false, elapsedSec: 0, startedAtMs: 0 };
+  }
+  if (typeName === "wobjdata") {
+    return [false, true, "", [[0, 0, 0], [1, 0, 0, 0]], [[0, 0, 0], [1, 0, 0, 0]]];
+  }
+  if (typeName === "tooldata") {
+    return [true, [[0, 0, 0], [1, 0, 0, 0]], [0.5, [0, 0, 0], [1, 0, 0, 0], 0, 0, 0]];
+  }
+  return 0;
+}
+
+export function extractCodeSignalNames(codeText: string): {
+  inputs: string[];
+  outputs: string[];
+} {
+  const inputs: string[] = [];
+  const outputs: string[] = [];
+  const seenInputs = new Set<string>();
+  const seenOutputs = new Set<string>();
+
+  const addSignal = (list: string[], seen: Set<string>, rawName: string | undefined) => {
+    if (!rawName) return;
+    const name = rawName.trim();
+    if (!/^[A-Za-z_]\w*$/.test(name)) return;
+    const upper = name.toUpperCase();
+    if (RAPID_SIGNAL_KEYWORDS.has(upper)) return;
+    const lower = name.toLowerCase();
+    if (seen.has(lower)) return;
+    seen.add(lower);
+    list.push(name);
+  };
+
+  const declaredVars = new Set<string>();
+  const rawLines = codeText.split("\n");
+  for (const rawLine of rawLines) {
+    const source = removeComment(rawLine).trim();
+    if (!source) continue;
+    const decl = parseDeclaration(source);
+    if (decl) {
+      for (const v of decl.variables) {
+        declaredVars.add(v.name.toLowerCase());
+      }
+    }
+  }
+
+  for (const rawLine of rawLines) {
+    const noComment = removeComment(rawLine);
+    const noStrings = noComment.replace(/"(?:[^"\\]|\\.)*"/g, '""');
+    const cleanLine = noStrings.trim();
+    if (!cleanLine) continue;
+
+    const isCompleteLine = /;\s*$/.test(cleanLine) || /\b(?:THEN|DO)\s*$/i.test(cleanLine);
+    if (!isCompleteLine) continue;
+
+    for (const m of cleanLine.matchAll(/\bWaitDI\s+([A-Za-z_]\w*)\s*,\s*[^;]+;/gi)) {
+      addSignal(inputs, seenInputs, m[1]);
+    }
+    for (const m of cleanLine.matchAll(/\bDInput\s*\(\s*([A-Za-z_]\w*)\s*\)/gi)) {
+      addSignal(inputs, seenInputs, m[1]);
+    }
+
+    for (const m of cleanLine.matchAll(/\b(?:Set|Reset|ResetDO|InvertDO)\s+([A-Za-z_]\w*)\s*;/gi)) {
+      addSignal(outputs, seenOutputs, m[1]);
+    }
+    for (const m of cleanLine.matchAll(
+      /\bSetDO\s+(?:\\SDelay\s*:=\s*[^,]+,\s*)?([A-Za-z_]\w*)\s*,\s*[^;]+;/gi
+    )) {
+      addSignal(outputs, seenOutputs, m[1]);
+    }
+    for (const m of cleanLine.matchAll(/\bWaitDO\s+([A-Za-z_]\w*)\s*,\s*[^;]+;/gi)) {
+      addSignal(outputs, seenOutputs, m[1]);
+    }
+    for (const m of cleanLine.matchAll(/\bDOutput\s*\(\s*([A-Za-z_]\w*)\s*\)/gi)) {
+      addSignal(outputs, seenOutputs, m[1]);
+    }
+    for (const m of cleanLine.matchAll(/\bPulseDO\s+([^;]+);/gi)) {
+      const cleaned = m[1]
+        .replace(/\\High\b\s*,?/gi, "")
+        .replace(/\\?PLength\s*:=\s*[^,\\]+\s*,?/gi, "")
+        .trim()
+        .replace(/^,|,$/g, "")
+        .trim();
+      if (/^[A-Za-z_]\w*$/.test(cleaned)) {
+        addSignal(outputs, seenOutputs, cleaned);
+      }
+    }
+
+    if (!parseDeclaration(cleanLine)) {
+      for (const m of cleanLine.matchAll(/\b(di[A-Z0-9_]\w*)\b/g)) {
+        if (!declaredVars.has(m[1].toLowerCase())) {
+          addSignal(inputs, seenInputs, m[1]);
+        }
+      }
+      for (const m of cleanLine.matchAll(/\b(do[A-Z0-9_]\w*)\b/g)) {
+        if (!declaredVars.has(m[1].toLowerCase())) {
+          addSignal(outputs, seenOutputs, m[1]);
+        }
+      }
+    }
+  }
+
+  return { inputs, outputs };
+}
+
+export function parseDeclaration(
+  source: string,
+  knownVariables?: Record<string, any>
+): {
+  variables: Array<{
+    name: string;
+    type: string;
+    storage: RapidStorageClass;
+    isArray: boolean;
+    hasInitializer: boolean;
+    initialValue?: any;
+  }>;
+} | null {
+  const match = source.match(
+    /^(?:(?:LOCAL|TASK)\s+)*(VAR|PERS|CONST)\s+([A-Za-z_]\w*)\s+(.+?);?$/i
+  );
+  if (!match) return null;
+  const storage = match[1].toUpperCase() as RapidStorageClass;
+  const typeName = match[2].toLowerCase();
+  const defsStr = match[3];
+
+  const variables: Array<{
+    name: string;
+    type: string;
+    storage: RapidStorageClass;
+    isArray: boolean;
+    hasInitializer: boolean;
+    initialValue?: any;
+  }> = [];
 
   const defs: string[] = [];
   let current = "";
@@ -938,29 +1169,30 @@ export function parseDeclaration(
   }
 
   for (const def of defs) {
-    const assignMatch = def.match(/^([A-Za-z_]\w*)(?:\{[^}]*\})?(?:\s*:=\s*(.+))?$/);
+    const assignMatch = def.match(/^([A-Za-z_]\w*)(\{([^}]*)\})?(?:\s*:=\s*(.+))?$/);
     if (assignMatch) {
       const name = assignMatch[1];
-      const rawVal = assignMatch[2]?.trim();
+      const isArray = Boolean(assignMatch[2]);
+      const arraySizeStr = assignMatch[3]?.trim();
+      const rawVal = assignMatch[4]?.trim();
+      const hasInitializer = rawVal !== undefined;
       let initialValue: any = undefined;
       if (rawVal !== undefined) {
-        initialValue = evaluateExpression(rawVal, { variables: {}, targetLibrary: targets });
+        initialValue = evaluateExpression(rawVal, {
+          variables: knownVariables ?? {},
+          targetLibrary: targets,
+        });
+      } else if (isArray) {
+        const len = Number(arraySizeStr);
+        if (Number.isInteger(len) && len > 0 && len <= 1000) {
+          initialValue = Array.from({ length: len }, () => getDefaultValueForType(typeName));
+        } else {
+          initialValue = getDefaultValueForType(typeName);
+        }
       } else {
-        if (typeName === "num" || typeName === "dnum") initialValue = 0;
-        else if (typeName === "bool") initialValue = false;
-        else if (typeName === "string") initialValue = "";
-        else if (typeName === "pos") initialValue = [0, 0, 0];
-        else if (typeName === "robtarget") initialValue = makeRobtargetFromPos([0, 0, 0]);
-        else if (typeName === "speeddata") initialValue = [100, 500, 5000, 1000];
-        else if (typeName === "clock") {
-          initialValue = { __rapidClock: true, running: false, elapsedSec: 0, startedAtMs: 0 };
-        } else if (typeName === "wobjdata") {
-          initialValue = [false, true, "", [[0, 0, 0], [1, 0, 0, 0]], [[0, 0, 0], [1, 0, 0, 0]]];
-        } else if (typeName === "tooldata") {
-          initialValue = [true, [[0, 0, 0], [1, 0, 0, 0]], [0.5, [0, 0, 0], [1, 0, 0, 0], 0, 0, 0]];
-        } else initialValue = 0;
+        initialValue = getDefaultValueForType(typeName);
       }
-      variables.push({ name, type: typeName, initialValue });
+      variables.push({ name, type: typeName, storage, isArray, hasInitializer, initialValue });
     }
   }
 
@@ -1248,6 +1480,32 @@ function splitMotionArgs(rest: string): string[] {
 
 let tempCounter = 0;
 
+function resolveDeclaredInitialValue(
+  declVar: {
+    name: string;
+    type: string;
+    storage: RapidStorageClass;
+    isArray: boolean;
+    initialValue?: any;
+  },
+  persistedVariables?: Record<string, any>
+): any {
+  const key = declVar.name.toLowerCase();
+  if (
+    declVar.storage === "PERS" &&
+    persistedVariables &&
+    key in persistedVariables &&
+    isCompatiblePersValue(declVar.type, persistedVariables[key], declVar.isArray)
+  ) {
+    const cloned = cloneRapidValue(persistedVariables[key]);
+    if (declVar.type === "clock" && cloned && typeof cloned === "object" && !Array.isArray(cloned)) {
+      return { ...cloned, running: false, startedAtMs: 0 };
+    }
+    return cloned;
+  }
+  return cloneRapidValue(declVar.initialValue);
+}
+
 function compileProcBody(
   body: { text: string; line: number }[],
   mergedTargetLibrary: Record<string, [number, number, number]>,
@@ -1258,6 +1516,9 @@ function compileProcBody(
     callStack?: string[];
     knownTargetVars?: Set<string>;
     isFunction?: boolean;
+    persVariables?: Set<string>;
+    variableMeta?: Record<string, VariableMetadata>;
+    persistedVariables?: Record<string, any>;
   }
 ): { commands: Command[]; error?: string; errorLine?: number } {
   const commands: Command[] = [];
@@ -1674,12 +1935,26 @@ function compileProcBody(
       source = source.replace(new RegExp(`\\b${param}\\b`, "gi"), val);
     }
 
-    const decl = parseDeclaration(source);
+    const decl = parseDeclaration(source, initialVariables);
     if (decl) {
       for (const v of decl.variables) {
-        initialVariables[v.name.toLowerCase()] = v.initialValue;
+        const key = v.name.toLowerCase();
+        if (!options?.isFunction && options?.variableMeta) {
+          options.variableMeta[key] = {
+            name: v.name,
+            type: v.type,
+            storage: v.storage,
+            isArray: v.isArray,
+          };
+        }
+        if (!options?.isFunction && v.storage === "PERS") {
+          options?.persVariables?.add(key);
+          initialVariables[key] = resolveDeclaredInitialValue(v, options?.persistedVariables);
+        } else {
+          initialVariables[key] = cloneRapidValue(v.initialValue);
+        }
         if (v.type === "robtarget" || v.type === "pos") {
-          knownTargetVars.add(v.name.toLowerCase());
+          knownTargetVars.add(key);
         }
       }
       continue;
@@ -1950,12 +2225,15 @@ function compileProcBody(
 
 export function compile(
   code: string,
-  targetLibrary: Record<string, [number, number, number]> = targets
+  targetLibrary: Record<string, [number, number, number]> = targets,
+  options?: { persistedVariables?: Record<string, any> }
 ): {
   commands: Command[];
   initialVariables?: Record<string, any>;
   codeTargets?: Record<string, [number, number, number]>;
   functions?: Record<string, CompiledFunctionDef>;
+  persVariables?: string[];
+  variableMeta?: Record<string, VariableMetadata>;
   error?: string;
   errorLine?: number;
 } {
@@ -1970,6 +2248,8 @@ export function compile(
   const functionsMap: Record<string, CompiledFunctionDef> = {};
   const initialVariables: Record<string, any> = {};
   const knownTargetVars = new Set<string>();
+  const persVariableSet = new Set<string>();
+  const variableMeta: Record<string, VariableMetadata> = {};
   let currentProc: ProcedureDefinition | null = null;
   let currentFunc: CompiledFunctionDef | null = null;
 
@@ -2038,7 +2318,7 @@ export function compile(
       const params = paramsStr
         ? paramsStr.split(",").map((p) => {
             const trimmed = p.trim();
-            const byRef = /^(?:VAR|INOUT)\b/i.test(trimmed);
+            const byRef = /^(?:VAR|PERS|INOUT)\b/i.test(trimmed);
             const m = trimmed.match(/^(?:(?:VAR|PERS|INOUT)\s+)?(?:[A-Za-z_]\w*\s+)?([A-Za-z_]\w*)$/i);
             return { name: m ? m[1].toLowerCase() : trimmed.toLowerCase(), byRef };
           })
@@ -2073,12 +2353,35 @@ export function compile(
     }
 
     if (!currentProc && !currentFunc) {
-      const decl = parseDeclaration(source);
+      const decl = parseDeclaration(source, initialVariables);
       if (decl) {
         for (const v of decl.variables) {
-          initialVariables[v.name.toLowerCase()] = v.initialValue;
+          const key = v.name.toLowerCase();
+          variableMeta[key] = {
+            name: v.name,
+            type: v.type,
+            storage: v.storage,
+            isArray: v.isArray,
+          };
+          if (v.storage === "PERS") {
+            persVariableSet.add(key);
+            initialVariables[key] = resolveDeclaredInitialValue(v, options?.persistedVariables);
+            if (
+              options?.persistedVariables &&
+              key in options.persistedVariables &&
+              (v.type === "robtarget" || v.type === "pos")
+            ) {
+              const persistedPos = extractPosFromValue(initialVariables[key]);
+              if (persistedPos) {
+                codeTargets[v.name] = persistedPos;
+                mergedTargetLibrary[v.name] = persistedPos;
+              }
+            }
+          } else {
+            initialVariables[key] = cloneRapidValue(v.initialValue);
+          }
           if (v.type === "robtarget" || v.type === "pos") {
-            knownTargetVars.add(v.name.toLowerCase());
+            knownTargetVars.add(key);
           }
         }
         continue;
@@ -2120,13 +2423,23 @@ export function compile(
     callStack: ["main"],
     knownTargetVars,
     isFunction: false,
+    persVariables: persVariableSet,
+    variableMeta,
+    persistedVariables: options?.persistedVariables,
   });
 
   if (compiled.error) {
     return { commands: [], error: compiled.error, errorLine: compiled.errorLine };
   }
 
-  return { commands: compiled.commands, initialVariables, codeTargets, functions: functionsMap };
+  return {
+    commands: compiled.commands,
+    initialVariables,
+    codeTargets,
+    functions: functionsMap,
+    persVariables: [...persVariableSet],
+    variableMeta,
+  };
 }
 
 export function targetNamesInCode(

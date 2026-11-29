@@ -2,6 +2,8 @@ import {
   compile,
   formatTPWrite,
   evaluateExpression,
+  extractCodeSignalNames,
+  parseDeclaration,
   setVariableByPath,
   extractPosFromValue,
   extractWorkObjectFromValue,
@@ -1102,6 +1104,161 @@ runTest("Etap 4: Drawing sheet pen contact, rotated wobj1 inverse transform, 3-p
     moveCmds[1].wobj !== "wobj1"
   ) {
     throw new Error(`Unexpected parsed tool/wobj metadata: ${JSON.stringify(moveCmds)}`);
+  }
+});
+
+runTest("extractCodeSignalNames ignores partial Set typing, comments, strings, and declared vars", () => {
+  // Typing Set character-by-character before ';' must produce zero signals
+  for (const partial of ["Set ", "Set d", "Set do", "Set doL", "Set doLa", "Set doLam", "Set doLamp"]) {
+    const res = extractCodeSignalNames(`MODULE MainModule\n  PROC main()\n    ${partial}\n  ENDPROC\nENDMODULE`);
+    if (res.outputs.length !== 0 || res.inputs.length !== 0) {
+      throw new Error(`Partial line "${partial}" leaked signals: ${JSON.stringify(res)}`);
+    }
+  }
+
+  // Typing IF DInput(diS) without THEN must also produce zero signals
+  const partialCond = extractCodeSignalNames(`MODULE MainModule\n  PROC main()\n    IF DInput(diS)\n  ENDPROC\nENDMODULE`);
+  if (partialCond.inputs.length !== 0 || partialCond.outputs.length !== 0) {
+    throw new Error(`Incomplete IF line leaked signals: ${JSON.stringify(partialCond)}`);
+  }
+
+  // Complete statements extract exact signals; comments, strings, and declared vars are ignored
+  const fullCode = `MODULE MainModule
+    VAR num distance := 0;
+    VAR bool done := FALSE;
+    VAR num diCustom := 0;
+    PROC main()
+      ! Set doFakeComment;
+      TPWrite "Set doFakeString";
+      distance := diCustom + 1;
+      IF done = FALSE THEN
+        Set doLamp;
+      ENDIF
+      Reset doValve;
+      SetDO \\SDelay:=0.5, doMotor, 1;
+      InvertDO doReady;
+      PulseDO \\High, \\PLength:=0.5, doPulse;
+      WaitDI diB1, 1;
+      WaitDO doReady, 1;
+      IF DInput(diSensor) = 1 THEN
+        IF diStart = 1 Set doRun;
+      ENDIF
+    ENDPROC
+  ENDMODULE`;
+  const full = extractCodeSignalNames(fullCode);
+  const expectedInputs = ["diB1", "diSensor", "diStart"];
+  const expectedOutputs = ["doLamp", "doValve", "doMotor", "doReady", "doPulse", "doRun"];
+  if (JSON.stringify(full.inputs) !== JSON.stringify(expectedInputs)) {
+    throw new Error(`Expected inputs ${JSON.stringify(expectedInputs)}, got ${JSON.stringify(full.inputs)}`);
+  }
+  if (JSON.stringify(full.outputs) !== JSON.stringify(expectedOutputs)) {
+    throw new Error(`Expected outputs ${JSON.stringify(expectedOutputs)}, got ${JSON.stringify(full.outputs)}`);
+  }
+
+  // Editing Set doLamp; -> Set doLed; leaves only doLed
+  const edited = extractCodeSignalNames(`MODULE MainModule\n  PROC main()\n    Set doLed;\n  ENDPROC\nENDMODULE`);
+  if (JSON.stringify(edited.outputs) !== JSON.stringify(["doLed"])) {
+    throw new Error(`Expected ["doLed"] after edit, got ${JSON.stringify(edited.outputs)}`);
+  }
+});
+
+runTest("PERS declarations, metadata, persistence across runs/programs, and FUNC by-ref", () => {
+  const declPers = parseDeclaration("TASK PERS num nCount := 0;");
+  const declVar = parseDeclaration("VAR num nTemp := 5;");
+  const declConst = parseDeclaration("CONST string sMode := \"AUTO\";");
+  const declArr = parseDeclaration("PERS num arr{3};");
+  if (!declPers || declPers.variables[0].storage !== "PERS" || declPers.variables[0].initialValue !== 0) {
+    throw new Error(`Unexpected PERS declaration parse: ${JSON.stringify(declPers)}`);
+  }
+  if (!declVar || declVar.variables[0].storage !== "VAR") {
+    throw new Error(`Unexpected VAR declaration parse: ${JSON.stringify(declVar)}`);
+  }
+  if (!declConst || declConst.variables[0].storage !== "CONST") {
+    throw new Error(`Unexpected CONST declaration parse: ${JSON.stringify(declConst)}`);
+  }
+  if (!declArr || !declArr.variables[0].isArray || JSON.stringify(declArr.variables[0].initialValue) !== "[0,0,0]") {
+    throw new Error(`Unexpected array PERS declaration parse: ${JSON.stringify(declArr)}`);
+  }
+
+  const prog1 = `MODULE MainModule
+    PERS num nCount := 0;
+    PERS bool bFlag := FALSE;
+    PERS string sTag := "init";
+    PERS pos pSaved := [10, 20, 30];
+    PERS num arr{3} := [1, 2, 3];
+    VAR num nTemp := 0;
+    FUNC num BumpPers(PERS num x)
+      x := x + 2;
+      RETURN x;
+    ENDFUNC
+    PROC main()
+      nTemp := BumpPers(nCount);
+    ENDPROC
+  ENDMODULE`;
+
+  // First run: no persisted variables yet
+  const run1 = compile(prog1, targets, { persistedVariables: {} });
+  if (run1.error) throw new Error(run1.error);
+  if (run1.initialVariables.ncount !== 0 || run1.variableMeta?.ncount?.storage !== "PERS") {
+    throw new Error(`Expected initial PERS nCount=0, got ${JSON.stringify(run1.initialVariables)}`);
+  }
+  if (!run1.persVariables?.includes("ncount") || run1.persVariables?.includes("ntemp")) {
+    throw new Error(`Unexpected persVariables list: ${JSON.stringify(run1.persVariables)}`);
+  }
+
+  // Simulate FUNC BumpPers(nCount) mutating nCount by reference during execution
+  const vars1 = { ...run1.initialVariables };
+  const bumpRes = evaluateExpression("BumpPers(nCount)", {
+    variables: vars1,
+    targetLibrary: targets,
+    functions: run1.functions,
+  });
+  if (bumpRes !== 2 || vars1.ncount !== 2) {
+    throw new Error(`Expected FUNC PERS by-ref bump to 2, got ret=${bumpRes}, ncount=${vars1.ncount}`);
+  }
+
+  // Second run with persisted values: PERS restores persisted values while VAR resets to 0
+  const persisted = {
+    ncount: 3,
+    bflag: true,
+    stag: "run2",
+    psaved: [111, 222, 333],
+    arr: [9, 8, 7],
+    ntemp: 999, // VAR must NOT be restored from persistedVariables
+  };
+  const run2 = compile(prog1, targets, { persistedVariables: persisted });
+  if (run2.error) throw new Error(run2.error);
+  if (
+    run2.initialVariables.ncount !== 3 ||
+    run2.initialVariables.bflag !== true ||
+    run2.initialVariables.stag !== "run2" ||
+    JSON.stringify(run2.initialVariables.psaved) !== "[111,222,333]" ||
+    JSON.stringify(run2.initialVariables.arr) !== "[9,8,7]" ||
+    run2.initialVariables.ntemp !== 0
+  ) {
+    throw new Error(`Unexpected run2 PERS/VAR initialization: ${JSON.stringify(run2.initialVariables)}`);
+  }
+
+  // Different second program in the same project (with or without ':=') receives persisted value
+  const prog2 = `MODULE SecondProg
+    PERS num nCount;
+    PROC main()
+      Incr nCount;
+    ENDPROC
+  ENDMODULE`;
+  const runProg2 = compile(prog2, targets, { persistedVariables: { ncount: 3 } });
+  if (runProg2.error) throw new Error(runProg2.error);
+  if (runProg2.initialVariables.ncount !== 3) {
+    throw new Error(`Expected prog2 without initializer to receive persisted nCount=3, got ${runProg2.initialVariables.ncount}`);
+  }
+
+  // Incompatible persisted type safely falls back to declared initialValue
+  const runBadType = compile(prog1, targets, {
+    persistedVariables: { ncount: "not-a-number", arr: 42 },
+  });
+  if (runBadType.error) throw new Error(runBadType.error);
+  if (runBadType.initialVariables.ncount !== 0 || JSON.stringify(runBadType.initialVariables.arr) !== "[1,2,3]") {
+    throw new Error(`Expected type mismatch fallback, got ${JSON.stringify(runBadType.initialVariables)}`);
   }
 });
 
