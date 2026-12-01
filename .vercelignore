@@ -1,0 +1,22 @@
+# Local / VCS
+.git
+.vercel
+.DS_Store
+node_modules
+dist
+
+# Docker / LAN deployment files
+Dockerfile
+docker-compose.yml
+nginx.conf
+
+# Non-runtime docs, exam materials & test scripts
+egzaminyRobotyk
+scripts
+docs
+AGENTS.md
+PLAN.md
+PROGRESS.md
+README.md
+implementation.md
+solutions.md

@@ -1,3 +1,4 @@
+import { studentTasks } from "../src/studentTasks.ts";
 import {
   compile,
   formatTPWrite,
@@ -1259,6 +1260,21 @@ runTest("PERS declarations, metadata, persistence across runs/programs, and FUNC
   if (runBadType.error) throw new Error(runBadType.error);
   if (runBadType.initialVariables.ncount !== 0 || JSON.stringify(runBadType.initialVariables.arr) !== "[1,2,3]") {
     throw new Error(`Expected type mismatch fallback, got ${JSON.stringify(runBadType.initialVariables)}`);
+  }
+});
+
+runTest("studentTasks catalog contains description-only tasks with no solution code", () => {
+  if (!Array.isArray(studentTasks) || studentTasks.length < 6) {
+    throw new Error(`Expected at least 6 student tasks, got ${studentTasks?.length}`);
+  }
+  for (const t of studentTasks) {
+    if (!t.title || !t.description || !Array.isArray(t.requirements) || t.requirements.length === 0) {
+      throw new Error(`Incomplete task definition: ${JSON.stringify(t)}`);
+    }
+    const combined = `${t.description}\n${t.requirements.join("\n")}`;
+    if (/\bPROC\s+main\b|\bENDMODULE\b|\bENDPROC\b/i.test(combined)) {
+      throw new Error(`Task ${t.id} should contain only description, not RAPID solution code.`);
+    }
   }
 });
 

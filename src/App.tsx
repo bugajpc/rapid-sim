@@ -27,6 +27,7 @@ import {
   type VariableMetadata,
 } from "./rapid";
 import { rapidDocEntries } from "./rapidDocs";
+import { studentTasks, type StudentTaskLevel } from "./studentTasks";
 import {
   blockConfig,
   checkObstacleCollision,
@@ -348,6 +349,9 @@ export function App() {
   const [docsOpen, setDocsOpen] = useState(false);
   const [docsSearch, setDocsSearch] = useState("");
   const [docsCategory, setDocsCategory] = useState<string>("All");
+  const [tasksOpen, setTasksOpen] = useState(false);
+  const [tasksSearch, setTasksSearch] = useState("");
+  const [tasksLevel, setTasksLevel] = useState<"Wszystkie" | StudentTaskLevel>("Wszystkie");
   const [cameraCommand, setCameraCommand] = useState<{ view: CameraViewPreset; seq: number }>();
 
   // Responsive layout state
@@ -4155,7 +4159,8 @@ export function App() {
         !tpPrompt &&
         !signalDialogOpen &&
         !renamingSensorId &&
-        !docsOpen
+        !docsOpen &&
+        !tasksOpen
       ) {
         setSceneDrawerOpen(false);
       }
@@ -4170,6 +4175,7 @@ export function App() {
     signalDialogOpen,
     renamingSensorId,
     docsOpen,
+    tasksOpen,
   ]);
 
   useEffect(
@@ -4760,6 +4766,13 @@ export function App() {
                 </button>
                 <button onClick={movePPToCursor} title="Move Program Pointer to cursor line">
                   PP to Cursor
+                </button>
+                <button
+                  className={tasksOpen ? "active" : ""}
+                  onClick={() => setTasksOpen((v) => !v)}
+                  title="Przykładowe zadania dla uczniów"
+                >
+                  Zadania
                 </button>
                 <button
                   className={docsOpen ? "active" : ""}
@@ -6160,6 +6173,110 @@ export function App() {
                     <code className="docs-sig">{entry.signature}</code>
                     <p>{entry.description}</p>
                     <pre className="docs-snippet">{entry.snippet}</pre>
+                  </article>
+                ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {tasksOpen && (
+        <div
+          className="docs-backdrop"
+          onMouseDown={() => setTasksOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setTasksOpen(false);
+          }}
+        >
+          <div
+            className="docs-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Zadania dla uczniów"
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <div className="docs-header">
+              <div>
+                <b>Zadania dla uczniów ({studentTasks.length})</b>
+                <small>Opisy zadań praktycznych do samodzielnego zaprogramowania w RAPID</small>
+              </div>
+              <button
+                className="docs-close"
+                onClick={() => setTasksOpen(false)}
+                aria-label="Zamknij listę zadań"
+              >
+                ×
+              </button>
+            </div>
+
+            <div className="docs-toolbar">
+              <input
+                autoFocus
+                value={tasksSearch}
+                onChange={(e) => setTasksSearch(e.target.value)}
+                placeholder="Szukaj zadania (np. PERS, wobj1, paleta, taśmociąg, sensor)..."
+                aria-label="Szukaj zadań dla uczniów"
+              />
+              <div className="docs-categories">
+                {(["Wszystkie", "Podstawowy", "Średni", "Zaawansowany", "Egzaminacyjny"] as const).map(
+                  (lvl) => (
+                    <button
+                      key={lvl}
+                      className={tasksLevel === lvl ? "active" : ""}
+                      onClick={() => setTasksLevel(lvl)}
+                    >
+                      {lvl}
+                    </button>
+                  )
+                )}
+              </div>
+            </div>
+
+            <div className="docs-list">
+              {studentTasks
+                .filter((task) => tasksLevel === "Wszystkie" || task.level === tasksLevel)
+                .filter((task) => {
+                  const q = tasksSearch.trim().toLowerCase();
+                  if (!q) return true;
+                  return (
+                    task.title.toLowerCase().includes(q) ||
+                    task.category.toLowerCase().includes(q) ||
+                    task.description.toLowerCase().includes(q) ||
+                    task.requirements.some((r) => r.toLowerCase().includes(q)) ||
+                    task.stationSetup.some((s) => s.toLowerCase().includes(q))
+                  );
+                })
+                .map((task) => (
+                  <article key={task.id} className="docs-card task-card">
+                    <div className="docs-card-top">
+                      <b>
+                        Zadanie {task.number}: {task.title}
+                      </b>
+                      <div className="task-badges">
+                        <span className={`task-level-badge level-${task.level.toLowerCase()}`}>
+                          {task.level}
+                        </span>
+                        <span className="docs-cat-badge">{task.category}</span>
+                      </div>
+                    </div>
+                    <div className="task-setup-tags">
+                      {task.stationSetup.map((item) => (
+                        <span key={item} className="task-setup-tag">
+                          {item}
+                        </span>
+                      ))}
+                    </div>
+                    <p>{task.description}</p>
+                    <ul className="task-reqs">
+                      {task.requirements.map((req) => (
+                        <li key={req}>{req}</li>
+                      ))}
+                    </ul>
+                    {task.signalsHint && task.signalsHint.length > 0 && (
+                      <div className="task-signals-hint">
+                        <span>Sygnały:</span> {task.signalsHint.join(", ")}
+                      </div>
+                    )}
                   </article>
                 ))}
             </div>
